@@ -1,0 +1,491 @@
+//! Background scanner: `jwalk` traversal + arena construction + aggregation.
+
+use super::message::ScanUpdate;
+use crate::model::{Node, NodeId, Tree, aggregate_sizes, link};
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use jwalk::WalkDirGeneric;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+
+/// How often to send a progress update (once per N processed entries).
+const PROGRESS_EVERY: u64 = 4096;
+
+/// jwalk walk whose per-entry `client_state` carries the file's byte length
+/// (`None` if the `stat` failed), computed on jwalk's parallel workers so the
+/// `stat` calls are not serialized on our scan thread. `ReadDirState` is
+/// unused (`()`).
+type SizedWalk = WalkDirGeneric<((), Option<u64>)>;
+
+/// Handle to a running scan: the update channel + the cancellation flag.
+pub struct ScanHandle {
+    pub rx: Receiver<ScanUpdate>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl ScanHandle {
+    /// Request cancellation. The thread will notice the flag and finish with a
+    /// `Cancelled` message.
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for ScanHandle {
+    /// When the handle goes away (new scan started, window closed) the scan
+    /// thread must not keep hammering the disk: signal cancellation and let the
+    /// thread wind down on its own. Deliberately **no `join`**: the handle is
+    /// dropped on the UI thread, and the walk can sit in a blocking syscall
+    /// (e.g. a dead network mount) — joining would freeze the UI with it. The
+    /// detached thread only reads the filesystem and its sends fail silently
+    /// once the receiver is gone, so letting it finish late (or die with the
+    /// process) is safe.
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Starts scanning `root` on a background thread. The thread is detached; it is
+/// controlled via the returned [`ScanHandle`] (channel + cancellation).
+pub fn spawn_scan(root: PathBuf) -> ScanHandle {
+    let (tx, rx) = unbounded::<ScanUpdate>();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_for_thread = Arc::clone(&cancel);
+
+    thread::Builder::new()
+        .name("foldarion-scan".into())
+        .spawn(move || run_scan(root, &tx, &cancel_for_thread))
+        .expect("failed to spawn scan thread");
+
+    ScanHandle { rx, cancel }
+}
+
+/// Child names to drop when reading directory `dir` during a scan rooted at
+/// the filesystem root (`/`). Anchored to exact `dir` paths, so user folders
+/// that merely share a name (`proc`, `Data`, …) are unaffected; scanning
+/// anything but `/` prunes nothing.
+///
+/// - Linux: virtual filesystems under `/` — they occupy no real disk space,
+///   and `/proc/kcore` alone reports terabytes of "size".
+/// - macOS: `/dev` (devfs), and the Data volume at `/System/Volumes/Data`,
+///   whose content is already walked through the firmlinks at the root
+///   (`/Users`, `/Applications`, …) — descending into it would count nearly
+///   the whole disk twice.
+fn pruned_children(dir: &Path, root_is_fs_root: bool) -> &'static [&'static str] {
+    if !root_is_fs_root {
+        return &[];
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if dir == Path::new("/") {
+            return &["proc", "sys", "dev", "run"];
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if dir == Path::new("/") {
+            return &["dev"];
+        }
+        if dir == Path::new("/System/Volumes") {
+            return &["Data"];
+        }
+    }
+    let _ = dir;
+    &[]
+}
+
+fn run_scan(root: PathBuf, tx: &Sender<ScanUpdate>, cancel: &AtomicBool) {
+    // Reserve a chunk up front so the arena does not reallocate from zero on the
+    // first thousands of entries; it still grows as needed for larger trees.
+    let mut nodes: Vec<Node> = Vec::with_capacity(1 << 16);
+    // stack[d] = NodeId of the node at depth d in the current DFS branch.
+    let mut stack: Vec<NodeId> = Vec::new();
+    // Non-directory entries — what the UI reports as "N files".
+    let mut files: u64 = 0;
+    // Everything walked (directories included) — drives the progress cadence.
+    let mut entries: u64 = 0;
+    // Entries skipped due to per-item access errors (permissions, busy/system
+    // files). Reported to the UI so the user knows the tree is incomplete.
+    let mut skipped: u64 = 0;
+
+    // jwalk yields entries in depth-first order; following symlinks is disabled
+    // by default (we do not dereference symlinks). The
+    // `process_read_dir` callback runs on jwalk's parallel workers: we stat each
+    // regular file there and stash its length in `client_state`, so the (many,
+    // slow) `stat` calls are spread across the pool instead of being made one by
+    // one on this thread while consuming the iterator.
+    let root_is_fs_root = root == Path::new("/");
+    let walk = SizedWalk::new(&root).skip_hidden(false).process_read_dir(
+        move |_depth, path, _read_state, children| {
+            // Subtrees that must never be counted (virtual filesystems, the
+            // firmlinked macOS Data volume) are dropped before traversal.
+            let prune = pruned_children(path, root_is_fs_root);
+            if !prune.is_empty() {
+                children.retain(|c| {
+                    !c.as_ref().is_ok_and(|e| {
+                        e.file_type().is_dir() && prune.iter().any(|n| e.file_name == *n)
+                    })
+                });
+            }
+            for child in children.iter_mut().flatten() {
+                let ft = child.file_type();
+                if !ft.is_dir() && !ft.is_symlink() {
+                    // `None` = the stat failed; counted as skipped below.
+                    child.client_state = child.metadata().map(|m| m.len()).ok();
+                }
+            }
+        },
+    );
+
+    for entry in walk {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = tx.send(ScanUpdate::Cancelled);
+            return;
+        }
+
+        // Per-item access errors are ignored — the app does not crash.
+        let entry = match entry {
+            Ok(e) => e,
+            Err(_) => {
+                skipped += 1;
+                continue;
+            }
+        };
+
+        // A directory whose children could not be listed (no read permission)
+        // is delivered as a normal entry with the error attached — jwalk does
+        // not yield a separate `Err` item for it. Count it: its contents are
+        // missing from the totals.
+        if entry.read_children_error.is_some() {
+            skipped += 1;
+        }
+
+        let depth = entry.depth;
+        let file_type = entry.file_type();
+        let is_dir = file_type.is_dir();
+        let is_symlink = file_type.is_symlink();
+        // File size (logical `len()`) was computed on a worker in the callback
+        // above. Folders and symlinks are 0 (folders are aggregated; symlinks
+        // are not dereferenced).
+        let size = if is_dir || is_symlink {
+            0
+        } else if let Some(len) = entry.client_state {
+            len
+        } else {
+            // The worker's stat failed (permissions): the entry stays in the
+            // tree (its name is known) but its size is missing, so it counts
+            // toward `skipped` like other unreadable items.
+            skipped += 1;
+            0
+        };
+        // `Owned` from `to_string_lossy` means the name was invalid UTF-8 and
+        // characters were replaced: a path rebuilt through this node will not
+        // match the real file, so the UI must disable path actions for it.
+        let (name, name_lossy): (Box<str>, bool) = match entry.file_name.to_string_lossy() {
+            std::borrow::Cow::Borrowed(s) => (s.into(), false),
+            std::borrow::Cow::Owned(s) => (s.into_boxed_str(), true),
+        };
+
+        let id = nodes.len() as NodeId;
+        if depth == 0 {
+            nodes.push(Node {
+                name,
+                size,
+                parent: id, // for the root, parent == its own id
+                first_child: None,
+                next_sibling: None,
+                is_dir,
+                name_lossy,
+            });
+            stack.clear();
+            stack.push(id);
+        } else {
+            // Guard against unexpected traversal order: skip if there is no valid parent.
+            if stack.len() < depth {
+                continue;
+            }
+            let parent = stack[depth - 1];
+            // Aggregation (see `aggregate_sizes`) relies on every parent having a
+            // smaller index than its descendants; this holds because jwalk yields
+            // in DFS pre-order. Assert it so a future traversal-order change fails
+            // loudly in debug builds instead of silently mis-summing.
+            debug_assert!(parent < id, "parent {parent} must precede child {id}");
+            // Prepend the child to the parent's child list (O(1)).
+            let next_sibling = nodes[parent as usize].first_child;
+            nodes.push(Node {
+                name,
+                size,
+                parent,
+                first_child: None,
+                next_sibling,
+                is_dir,
+                name_lossy,
+            });
+            nodes[parent as usize].first_child = link(id);
+            stack.truncate(depth);
+            stack.push(id);
+        }
+
+        entries += 1;
+        if !is_dir {
+            files += 1;
+        }
+        if entries.is_multiple_of(PROGRESS_EVERY) {
+            let _ = tx.send(ScanUpdate::Progress {
+                files,
+                current: entry.path(),
+            });
+        }
+    }
+
+    // The root entry is always the first one yielded, so an empty arena means
+    // the root itself could not be read (an empty *folder* still yields its root
+    // node with no children and aggregates to size 0).
+    if nodes.is_empty() {
+        let _ = tx.send(ScanUpdate::Failed(
+            "Root path is inaccessible or could not be read".into(),
+        ));
+        return;
+    }
+
+    let mut tree = Tree {
+        nodes,
+        root: 0,
+        root_path: root,
+    };
+    aggregate_sizes(&mut tree);
+    let _ = tx.send(ScanUpdate::Done { tree, skipped });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::io::Write;
+    use std::path::Path;
+
+    fn write_file(path: &Path, bytes: usize) {
+        let mut f = fs::File::create(path).unwrap();
+        f.write_all(&vec![0u8; bytes]).unwrap();
+    }
+
+    fn recv_done(handle: &ScanHandle) -> (Tree, u64) {
+        loop {
+            match handle.rx.recv().unwrap() {
+                ScanUpdate::Done { tree, skipped } => return (tree, skipped),
+                ScanUpdate::Progress { .. } => {}
+                ScanUpdate::Cancelled => panic!("unexpected cancellation"),
+                ScanUpdate::Failed(e) => panic!("scan failed: {e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn scans_and_aggregates_nested_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_file(&root.join("a.bin"), 100);
+        fs::create_dir(root.join("sub")).unwrap();
+        write_file(&root.join("sub").join("b.bin"), 200);
+        write_file(&root.join("sub").join("c.bin"), 50);
+        fs::create_dir(root.join("sub").join("deep")).unwrap();
+        write_file(&root.join("sub").join("deep").join("d.bin"), 300);
+        fs::create_dir(root.join("other")).unwrap();
+        write_file(&root.join("other").join("e.bin"), 25);
+
+        let handle = spawn_scan(root.to_path_buf());
+        let (tree, _) = recv_done(&handle);
+
+        // End-to-end aggregation correctness (this also verifies that building
+        // parent links from jwalk's DFS order works).
+        assert_eq!(tree.node(tree.root()).size, 100 + 200 + 50 + 300 + 25);
+
+        let sub = tree
+            .children(tree.root())
+            .find(|&id| &*tree.node(id).name == "sub")
+            .expect("there should be a 'sub' folder");
+        assert_eq!(tree.node(sub).size, 200 + 50 + 300);
+        assert!(tree.node(sub).is_dir);
+
+        // The full path is reconstructed correctly.
+        let deep = tree
+            .children(sub)
+            .find(|&id| &*tree.node(id).name == "deep")
+            .unwrap();
+        assert_eq!(tree.path_of(deep), root.join("sub").join("deep"));
+    }
+
+    #[test]
+    fn empty_dir_aggregates_to_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = spawn_scan(dir.path().to_path_buf());
+        let (tree, _) = recv_done(&handle);
+        assert_eq!(tree.node(tree.root()).size, 0);
+    }
+
+    /// The size-model invariant: symlinks are never
+    /// dereferenced — a link to a file or directory contributes 0 bytes and is
+    /// not descended into, so linked content is not double-counted.
+    #[test]
+    #[cfg(unix)]
+    fn symlinks_are_not_dereferenced() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_file(&root.join("real.bin"), 1000);
+        fs::create_dir(root.join("sub")).unwrap();
+        write_file(&root.join("sub").join("inner.bin"), 500);
+        std::os::unix::fs::symlink(root.join("real.bin"), root.join("file_link")).unwrap();
+        std::os::unix::fs::symlink(root.join("sub"), root.join("dir_link")).unwrap();
+
+        let handle = spawn_scan(root.to_path_buf());
+        let (tree, _) = recv_done(&handle);
+
+        // Only the real file and the real dir contents are counted.
+        assert_eq!(tree.node(tree.root()).size, 1500);
+        // The links themselves are 0-byte leaves (a dir link has no children).
+        let link = tree
+            .children(tree.root())
+            .find(|&id| &*tree.node(id).name == "dir_link")
+            .expect("dir_link should be in the tree");
+        assert_eq!(tree.node(link).size, 0);
+        assert_eq!(tree.children(link).count(), 0);
+    }
+
+    /// A directory that cannot be read at all (000): the walk yields an error
+    /// entry, which must land in `skipped` — and never crash the scan.
+    #[test]
+    #[cfg(unix)]
+    fn unreadable_dir_counts_as_skipped() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_file(&root.join("ok.bin"), 10);
+        let sealed = root.join("sealed");
+        fs::create_dir(&sealed).unwrap();
+        write_file(&sealed.join("secret.bin"), 100);
+        fs::set_permissions(&sealed, fs::Permissions::from_mode(0o000)).unwrap();
+        // Under root the permission bits do not bite — nothing to test then.
+        if fs::read_dir(&sealed).is_ok() {
+            fs::set_permissions(&sealed, fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+
+        let handle = spawn_scan(root.to_path_buf());
+        let (tree, skipped) = recv_done(&handle);
+        fs::set_permissions(&sealed, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(skipped >= 1, "the unreadable dir must count as skipped");
+        assert_eq!(tree.node(tree.root()).size, 10);
+    }
+
+    /// Pruning of system paths (`/proc`, `/dev`, `/System/Volumes/Data`, …) is
+    /// anchored to their absolute locations under `/`: folders that merely
+    /// share a name, scanned from anywhere else, must be walked normally.
+    #[test]
+    fn prune_is_anchored_to_absolute_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for name in ["proc", "sys", "dev", "run", "Data"] {
+            fs::create_dir(root.join(name)).unwrap();
+            write_file(&root.join(name).join("f.bin"), 10);
+        }
+
+        let handle = spawn_scan(root.to_path_buf());
+        let (tree, _) = recv_done(&handle);
+        assert_eq!(tree.node(tree.root()).size, 50);
+    }
+
+    /// A directory readable but not searchable (r-- on unix): its entries are
+    /// listed by name, but stat'ing them fails — those entries must be counted
+    /// in `skipped` instead of silently becoming "0 bytes".
+    #[test]
+    #[cfg(unix)]
+    fn stat_failures_count_as_skipped() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let locked = root.join("locked");
+        fs::create_dir(&locked).unwrap();
+        write_file(&locked.join("hidden.bin"), 100);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o444)).unwrap();
+        // Under root the permission bits do not bite — nothing to test then.
+        if fs::metadata(locked.join("hidden.bin")).is_ok() {
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+
+        let handle = spawn_scan(root.to_path_buf());
+        let (tree, skipped) = recv_done(&handle);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(skipped, 1, "the un-stat-able file must count as skipped");
+        // The entry itself is still in the tree, with an unknown (0) size.
+        assert_eq!(tree.node(tree.root()).size, 0);
+    }
+
+    /// Invalid-UTF-8 file names survive the scan (lossily decoded) but are
+    /// flagged, so path-based actions can be disabled for them. Linux-only:
+    /// APFS on macOS rejects invalid UTF-8 names outright.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn invalid_utf8_names_are_flagged_lossy() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_file(&root.join(OsStr::from_bytes(b"bad\xFFname.bin")), 10);
+        write_file(&root.join("good.bin"), 5);
+
+        let handle = spawn_scan(root.to_path_buf());
+        let (tree, _) = recv_done(&handle);
+
+        let bad = tree
+            .children(tree.root())
+            .find(|&id| tree.node(id).name.contains('\u{FFFD}'))
+            .expect("the invalid-UTF-8 entry should be in the tree");
+        assert!(tree.node(bad).name_lossy);
+        assert!(!tree.path_is_exact(bad));
+
+        let good = tree
+            .children(tree.root())
+            .find(|&id| &*tree.node(id).name == "good.bin")
+            .unwrap();
+        assert!(!tree.node(good).name_lossy);
+        assert!(tree.path_is_exact(good));
+    }
+
+    #[test]
+    fn cancel_mid_walk_ends_with_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // Enough files that at least one Progress is emitted before the walk
+        // completes, leaving plenty of remaining entries during which the
+        // cancellation flag is guaranteed to be observed.
+        let n = (PROGRESS_EVERY as usize) * 3;
+        for i in 0..n {
+            write_file(&root.join(format!("f{i}.bin")), 0);
+        }
+
+        let handle = spawn_scan(root.to_path_buf());
+
+        // Wait until the walk is actually in flight (first Progress), then cancel.
+        match handle.rx.recv().unwrap() {
+            ScanUpdate::Progress { .. } => handle.cancel(),
+            ScanUpdate::Done { .. } => panic!("scan finished before it could be cancelled"),
+            ScanUpdate::Cancelled => panic!("cancelled before any progress"),
+            ScanUpdate::Failed(e) => panic!("scan failed: {e}"),
+        }
+
+        // A mid-walk cancellation must terminate the scan with `Cancelled`, never
+        // with `Done`.
+        loop {
+            match handle.rx.recv().unwrap() {
+                ScanUpdate::Progress { .. } => continue,
+                ScanUpdate::Cancelled => break,
+                ScanUpdate::Done { .. } => panic!("received Done after cancellation"),
+                ScanUpdate::Failed(e) => panic!("scan failed: {e}"),
+            }
+        }
+    }
+}

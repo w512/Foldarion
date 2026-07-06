@@ -1,0 +1,69 @@
+//! OS-level side effects triggered from the UI: reveal a path in the platform
+//! file manager and move a path to the trash. Kept out of the render code so the
+//! treemap stays a pure view.
+
+use std::path::Path;
+use std::process::Command;
+
+/// Opens the platform file manager with `path` revealed/selected. Best-effort:
+/// any failure (no file manager, spawn error) is ignored — this is a convenience
+/// action, never critical.
+pub fn reveal_in_file_manager(path: &Path) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open").arg("-R").arg(path).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // `explorer /select,<path>` must be a single argument, with the path
+        // quoted so a comma inside it is not taken as a separator. `raw_arg`
+        // keeps our quotes as-is (plain `arg` would re-escape them); `"`
+        // itself cannot occur in Windows file names.
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("explorer.exe")
+            .raw_arg(format!("/select,\"{}\"", path.display()))
+            .spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // xdg-open has no "select" concept, so open the containing directory.
+        let target = path.parent().unwrap_or(path);
+        let _ = Command::new("xdg-open").arg(target).spawn();
+    }
+}
+
+/// Outcome of [`confirm_and_trash`]. A failure carries a user-facing message —
+/// the caller must surface it, never swallow it.
+pub enum TrashOutcome {
+    /// The user dismissed the confirmation dialog; nothing was done.
+    Cancelled,
+    /// The item is in the trash.
+    Trashed,
+    /// The delete failed (permissions, file in use, …).
+    Failed(String),
+}
+
+/// Asks for confirmation (native dialog) and, if granted, moves `path` to the
+/// trash. Never uses `fs::remove`: user-facing deletes go to the trash.
+pub fn confirm_and_trash(path: &Path) -> TrashOutcome {
+    let confirmed = rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Warning)
+        .set_title("Move to trash")
+        .set_description(format!(
+            "Move this item to the trash?\n\n{}",
+            path.display()
+        ))
+        .set_buttons(rfd::MessageButtons::OkCancel)
+        .show();
+
+    if confirmed != rfd::MessageDialogResult::Ok {
+        return TrashOutcome::Cancelled;
+    }
+    match trash::delete(path) {
+        Ok(()) => TrashOutcome::Trashed,
+        Err(e) => TrashOutcome::Failed(format!(
+            "Could not move \"{}\" to the trash: {e}",
+            path.display()
+        )),
+    }
+}

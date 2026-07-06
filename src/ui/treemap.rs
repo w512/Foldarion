@@ -1,0 +1,868 @@
+//! Treemap render + interaction.
+//!
+//! Draws up to two nested levels of squarified blocks, does hit-testing for
+//! hover/selection, handles single-click (select) vs double-click (drill-down),
+//! arrow-key navigation, a right-click context menu, and a short zoom-in
+//! animation when the level changes.
+
+use crate::actions;
+use crate::layout::{LRect, squarify};
+use crate::model::{Node, NodeId, Tree};
+use crate::ui::icons;
+use crate::util::{format_bytes, truncate_end};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, FontId, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
+};
+use std::collections::HashSet;
+
+/// Absolute floor (in pixels) below which cells are not even stored while
+/// building the layout. The user-facing draw threshold ([`ViewOpts::min_side`])
+/// filters further at draw time and can be raised above this.
+const BUILD_FLOOR: f64 = 2.0;
+/// Minimum block dimensions for which drawing a label makes sense.
+const LABEL_MIN_W: f32 = 44.0;
+const LABEL_MIN_H: f32 = 22.0;
+/// Only nest a second level into blocks at least this big (keeps the picture
+/// legible and the layout cheap).
+const NEST_MIN_W: f32 = 96.0;
+const NEST_MIN_H: f32 = 72.0;
+/// Strip reserved at the top of a nested block for its own label, plus padding.
+const NEST_HEADER: f64 = 16.0;
+const NEST_PAD: f64 = 2.0;
+/// Duration of the zoom-in animation on a level change, in seconds.
+const ANIM_TIME: f64 = 0.18;
+
+/// How block fill colors are chosen.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorScheme {
+    /// Distinct hue per block, by size rank within the level (default).
+    #[default]
+    Rank,
+    /// Hue by file type (extension); directories share a neutral hue.
+    Type,
+    /// Warm = large, cool = small, on a log scale of absolute size.
+    Heat,
+}
+
+impl ColorScheme {
+    pub const ALL: [ColorScheme; 3] = [ColorScheme::Rank, ColorScheme::Type, ColorScheme::Heat];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ColorScheme::Rank => "By size rank",
+            ColorScheme::Type => "By file type",
+            ColorScheme::Heat => "By size (heat)",
+        }
+    }
+
+    /// Stable string for persistence.
+    pub fn as_key(self) -> &'static str {
+        match self {
+            ColorScheme::Rank => "rank",
+            ColorScheme::Type => "type",
+            ColorScheme::Heat => "heat",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.as_key() == s)
+    }
+}
+
+/// View knobs the app owns and passes in each frame.
+#[derive(Clone, Copy)]
+pub struct ViewOpts {
+    pub scheme: ColorScheme,
+    /// Draw threshold: blocks with a side smaller than this are not drawn.
+    pub min_side: f32,
+    /// Append each block's share of its parent to the label.
+    pub show_percent: bool,
+    /// Binary (GiB) vs decimal (GB) size units.
+    pub binary: bool,
+    /// Use a colorblind-safe palette (categorical Okabe–Ito, sequential viridis).
+    pub colorblind: bool,
+    /// Draw the color legend above the map.
+    pub show_legend: bool,
+}
+
+impl Default for ViewOpts {
+    fn default() -> Self {
+        Self {
+            scheme: ColorScheme::default(),
+            min_side: 3.0,
+            show_percent: true,
+            binary: true,
+            colorblind: false,
+            show_legend: true,
+        }
+    }
+}
+
+/// One drawn rectangle: a direct child (`depth == 0`) or grandchild (`depth == 1`)
+/// of the current node.
+struct Cell {
+    id: NodeId,
+    rect: LRect,
+    depth: u8,
+    /// Rank of the `depth == 0` ancestor within the level, used for coloring so
+    /// nested cells share their parent's hue.
+    rank: usize,
+}
+
+/// Cached layout + interaction state so the (potentially large) squarify pass is
+/// not repeated on every frame. Layout is in *local* coordinates (origin `0,0`)
+/// so it survives the panel being shifted around; only the current node and the
+/// widget's pixel size invalidate it.
+#[derive(Default)]
+pub struct TreemapCache {
+    key: Option<(NodeId, u32, u32)>,
+    cells: Vec<Cell>,
+    /// Node the context menu currently targets (captured on right-click).
+    menu_target: Option<NodeId>,
+    /// Level shown last frame and when it last changed — drives the animation.
+    last_level: Option<NodeId>,
+    anim_start: f64,
+    /// Cached "by file type" legend categories for the given level.
+    legend: Option<(NodeId, LegendCats)>,
+}
+
+/// Legend categories with aggregate sizes: `None` = folders, `Some(ext)` =
+/// files with that extension.
+type LegendCats = Vec<(Option<String>, u64)>;
+
+impl TreemapCache {
+    /// Drops the cached layout and legend after the tree changed in place
+    /// (e.g. a subtree was detached), so the next frame rebuilds from fresh
+    /// data even though the level and widget size are unchanged.
+    pub fn invalidate(&mut self) {
+        self.key = None;
+        self.legend = None;
+    }
+}
+
+/// Selection change requested by the treemap this frame.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum SelectAction {
+    /// Leave the selection as it is.
+    #[default]
+    Keep,
+    /// Clear the selection (clicked empty space).
+    Clear,
+    /// Select this node.
+    Set(NodeId),
+}
+
+/// What the user asked the treemap to do this frame. All fields default to
+/// "nothing"; the app applies whichever are set.
+#[derive(Default)]
+pub struct TreemapAction {
+    /// Drill into this directory (double-click, or Enter on a selected dir).
+    pub drill_into: Option<NodeId>,
+    /// Selection change (single click, arrow key, or click on empty space).
+    pub select: SelectAction,
+    /// Move this node to the trash (context menu) — the app confirms and rescans.
+    pub trash: Option<NodeId>,
+}
+
+/// Draws the treemap of `current`'s children and returns the requested actions.
+/// `selected` is the currently selected node (highlighted), if any; `matches`
+/// is the set of nodes matching the active search (empty when not searching).
+pub fn show(
+    ui: &mut egui::Ui,
+    tree: &Tree,
+    current: NodeId,
+    selected: Option<NodeId>,
+    opts: ViewOpts,
+    matches: &HashSet<NodeId>,
+    cache: &mut TreemapCache,
+) -> TreemapAction {
+    let size = ui.available_size();
+    let (response, painter) = ui.allocate_painter(size, Sense::click());
+    let rect = response.rect;
+    let now = ui.input(|i| i.time);
+
+    // A change of level (re)starts the zoom animation.
+    if cache.last_level != Some(current) {
+        cache.last_level = Some(current);
+        cache.anim_start = now;
+    }
+
+    // Rebuild the cached cells only when the level or widget size changed.
+    let key = (
+        current,
+        rect.width().round() as u32,
+        rect.height().round() as u32,
+    );
+    if cache.key != Some(key) {
+        cache.cells = build_cells(tree, current, rect.width() as f64, rect.height() as f64);
+        cache.key = Some(key);
+    }
+
+    let mut action = TreemapAction::default();
+
+    if cache.cells.is_empty() {
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "(empty)",
+            FontId::proportional(14.0),
+            Color32::GRAY,
+        );
+        return action;
+    }
+
+    let origin = rect.min.to_vec2();
+    let to_screen = |lr: &LRect| {
+        Rect::from_min_size(
+            Pos2::new(lr.x as f32, lr.y as f32) + origin,
+            Vec2::new(lr.w as f32, lr.h as f32),
+        )
+    };
+
+    // Hit-test in reverse so the deepest (topmost-drawn) cell under the cursor
+    // wins over the parent it sits inside.
+    let hover_pos = response.hover_pos();
+    let hovered = hover_pos.and_then(|p| {
+        cache
+            .cells
+            .iter()
+            .rev()
+            .find(|c| to_screen(&c.rect).contains(p))
+            .map(|c| c.id)
+    });
+
+    // Zoom-in animation: blocks grow from slightly small to full size on a level
+    // change. Kept subtle; repaint until it settles.
+    let t = ((now - cache.anim_start) / ANIM_TIME).clamp(0.0, 1.0);
+    if t < 1.0 {
+        ui.ctx().request_repaint();
+    }
+    let scale = lerp(0.93, 1.0, ease_out_cubic(t as f32));
+    let center = rect.center();
+    let anim = |r: Rect| {
+        Rect::from_min_max(
+            center + (r.min - center) * scale,
+            center + (r.max - center) * scale,
+        )
+    };
+
+    let min_side = opts.min_side.max(BUILD_FLOOR as f32);
+    for cell in &cache.cells {
+        let r = anim(to_screen(&cell.rect));
+        if r.width() < min_side || r.height() < min_side {
+            continue;
+        }
+        let node = tree.node(cell.id);
+        let mut fill = cell_color(opts.scheme, node, cell.rank, opts.colorblind);
+        if cell.depth > 0 {
+            fill = fill.gamma_multiply(0.72); // nested cells sit darker inside the parent
+        }
+        if hovered == Some(cell.id) {
+            fill = lighten(fill);
+        }
+
+        let inner = r.shrink(1.0);
+        painter.rect_filled(inner, CornerRadius::same(2), fill);
+        painter.rect_stroke(
+            inner,
+            CornerRadius::same(2),
+            Stroke::new(1.0, Color32::from_black_alpha(50)),
+            StrokeKind::Inside,
+        );
+
+        // Highlight blocks matching the active search (the same capped result
+        // set the side panel lists, so map and panel stay in sync).
+        if matches.contains(&cell.id) {
+            painter.rect_stroke(
+                inner,
+                CornerRadius::same(2),
+                Stroke::new(2.0, Color32::from_rgb(255, 214, 64)),
+                StrokeKind::Inside,
+            );
+        }
+
+        if r.width() >= LABEL_MIN_W && r.height() >= LABEL_MIN_H {
+            draw_label(&painter, inner, node, fill, opts, tree);
+        }
+    }
+
+    // Selection highlight, drawn on top of everything.
+    if let Some(sel) = selected
+        && let Some(cell) = cache.cells.iter().find(|c| c.id == sel)
+    {
+        let r = anim(to_screen(&cell.rect)).shrink(1.0);
+        painter.rect_stroke(
+            r,
+            CornerRadius::same(2),
+            Stroke::new(2.0, Color32::WHITE),
+            StrokeKind::Inside,
+        );
+    }
+
+    handle_pointer(&response, tree, hovered, opts.binary, &mut action, cache);
+    handle_keyboard(ui, tree, current, selected, cache, &mut action);
+    hover_tooltip(&response, tree, hovered, opts.binary);
+
+    action
+}
+
+/// Mouse interaction: single-click selects, double-click drills into a dir,
+/// right-click opens the context menu for the block under the cursor.
+fn handle_pointer(
+    response: &egui::Response,
+    tree: &Tree,
+    hovered: Option<NodeId>,
+    binary: bool,
+    action: &mut TreemapAction,
+    cache: &mut TreemapCache,
+) {
+    if response.double_clicked()
+        && let Some(id) = hovered
+        && tree.node(id).is_dir
+    {
+        action.drill_into = Some(id);
+    } else if response.clicked() {
+        // Single click selects; clicking empty space clears the selection.
+        action.select = match hovered {
+            Some(id) => SelectAction::Set(id),
+            None => SelectAction::Clear,
+        };
+    }
+
+    if response.secondary_clicked() {
+        cache.menu_target = hovered;
+        if let Some(id) = hovered {
+            action.select = SelectAction::Set(id);
+        }
+    }
+
+    let menu_target = cache.menu_target;
+    response.context_menu(|ui| {
+        let Some(id) = menu_target else {
+            ui.close();
+            return;
+        };
+        let path = tree.path_of(id);
+        // A lossily-decoded segment means `path` does not name the real file —
+        // acting on it would hit the wrong target, so path actions are disabled.
+        let path_exact = tree.path_is_exact(id);
+        const LOSSY_NOTE: &str = "The real name contains characters that could not \
+                                  be decoded, so the path cannot be reconstructed.";
+        ui.label(truncated_menu_title(tree, id, binary));
+        ui.separator();
+        if ui
+            .add_enabled(
+                path_exact,
+                egui::Button::new(format!("{} Reveal in file manager", icons::REVEAL)),
+            )
+            .on_disabled_hover_text(LOSSY_NOTE)
+            .clicked()
+        {
+            actions::reveal_in_file_manager(&path);
+            ui.close();
+        }
+        if ui
+            .add_enabled(
+                path_exact,
+                egui::Button::new(format!("{} Copy path", icons::COPY)),
+            )
+            .on_disabled_hover_text(LOSSY_NOTE)
+            .clicked()
+        {
+            ui.ctx().copy_text(path.display().to_string());
+            ui.close();
+        }
+        ui.separator();
+        if ui
+            .add_enabled(
+                path_exact,
+                egui::Button::new(format!("{} Move to trash…", icons::TRASH)),
+            )
+            .on_disabled_hover_text(LOSSY_NOTE)
+            .clicked()
+        {
+            action.trash = Some(id);
+            ui.close();
+        }
+    });
+}
+
+/// Keyboard: arrows move the selection to the nearest top-level block, Enter
+/// drills into the selected directory. (Backspace/Esc are handled by the app.)
+fn handle_keyboard(
+    ui: &egui::Ui,
+    tree: &Tree,
+    current: NodeId,
+    selected: Option<NodeId>,
+    cache: &TreemapCache,
+    action: &mut TreemapAction,
+) {
+    // Don't steal keys while a text field (e.g. search) is focused.
+    if ui.ctx().egui_wants_keyboard_input() {
+        return;
+    }
+    let dir = ui.input(|i| {
+        if i.key_pressed(Key::ArrowRight) {
+            Some(Vec2::RIGHT)
+        } else if i.key_pressed(Key::ArrowLeft) {
+            Some(Vec2::LEFT)
+        } else if i.key_pressed(Key::ArrowDown) {
+            Some(Vec2::DOWN)
+        } else if i.key_pressed(Key::ArrowUp) {
+            Some(Vec2::UP)
+        } else {
+            None
+        }
+    });
+
+    if let Some(dir) = dir {
+        // Navigate over the top-level blocks only, for predictability.
+        let tops: Vec<(NodeId, Pos2)> = cache
+            .cells
+            .iter()
+            .filter(|c| c.depth == 0)
+            .map(|c| (c.id, local_center(&c.rect)))
+            .collect();
+        if !tops.is_empty() {
+            let from = selected.and_then(|s| tops.iter().find(|(id, _)| *id == s).map(|(_, p)| *p));
+            action.select = SelectAction::Set(match from {
+                Some(from) => nearest_in_direction(&tops, from, dir).unwrap_or(tops[0].0),
+                None => tops[0].0,
+            });
+        }
+    }
+
+    if ui.input(|i| i.key_pressed(Key::Enter)) {
+        // Enter drills into the selected directory (may be a grandchild — that is
+        // a convenient two-level jump).
+        let target = match action.select {
+            SelectAction::Set(id) => Some(id),
+            SelectAction::Clear => None,
+            SelectAction::Keep => selected,
+        };
+        if let Some(id) = target
+            && id != current
+            && tree.node(id).is_dir
+        {
+            action.drill_into = Some(id);
+        }
+    }
+}
+
+/// Persistent hover tooltip: path, size, and shares of parent and root.
+fn hover_tooltip(response: &egui::Response, tree: &Tree, hovered: Option<NodeId>, binary: bool) {
+    let Some(id) = hovered else { return };
+    let node = tree.node(id);
+    let path = tree.path_of(id);
+    let parent_size = tree.node(node.parent).size.max(1);
+    let root_size = tree.node(tree.root()).size.max(1);
+    let share_parent = node.size as f64 / parent_size as f64 * 100.0;
+    let share_root = node.size as f64 / root_size as f64 * 100.0;
+    // Direct-child breakdown for folders (cheap — one level, no deep walk).
+    let child_counts = node.is_dir.then(|| {
+        let (mut files, mut dirs) = (0u32, 0u32);
+        for c in tree.children(id) {
+            if tree.node(c).is_dir {
+                dirs += 1;
+            } else {
+                files += 1;
+            }
+        }
+        (files, dirs)
+    });
+
+    response.clone().on_hover_ui_at_pointer(|ui| {
+        ui.strong(path.display().to_string());
+        ui.label(format!("Size: {}", format_bytes(node.size, binary)));
+        ui.label(format!("Share of parent: {share_parent:.1}%"));
+        ui.label(format!("Share of root: {share_root:.1}%"));
+        if let Some((files, dirs)) = child_counts {
+            ui.label(format!("Contains: {files} files, {dirs} folders (direct)"));
+        }
+    });
+}
+
+/// Builds the (cached) list of cells for the current level, nesting one extra
+/// level into blocks that are large enough.
+fn build_cells(tree: &Tree, current: NodeId, w: f64, h: f64) -> Vec<Cell> {
+    let mut cells = Vec::new();
+    let top = layout_children(
+        tree,
+        current,
+        LRect {
+            x: 0.0,
+            y: 0.0,
+            w,
+            h,
+        },
+    );
+    for (rank, (id, r)) in top.into_iter().enumerate() {
+        cells.push(Cell {
+            id,
+            rect: r,
+            depth: 0,
+            rank,
+        });
+
+        let big_enough = r.w >= NEST_MIN_W as f64 && r.h >= NEST_MIN_H as f64;
+        if tree.node(id).is_dir && big_enough {
+            let content = LRect {
+                x: r.x + NEST_PAD,
+                y: r.y + NEST_HEADER,
+                w: r.w - 2.0 * NEST_PAD,
+                h: r.h - NEST_HEADER - NEST_PAD,
+            };
+            if content.w > 0.0 && content.h > 0.0 {
+                for (cid, cr) in layout_children(tree, id, content) {
+                    if cr.w >= BUILD_FLOOR && cr.h >= BUILD_FLOOR {
+                        cells.push(Cell {
+                            id: cid,
+                            rect: cr,
+                            depth: 1,
+                            rank,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    cells
+}
+
+/// Squarified layout of `node`'s non-empty children (descending size, id-stable
+/// tie-break) within `area`.
+fn layout_children(tree: &Tree, node: NodeId, area: LRect) -> Vec<(NodeId, LRect)> {
+    let mut items: Vec<(NodeId, u64)> = tree
+        .children(node)
+        .map(|id| (id, tree.node(id).size))
+        .filter(|(_, s)| *s > 0)
+        .collect();
+    items.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    squarify(&items, area)
+}
+
+fn truncated_menu_title(tree: &Tree, id: NodeId, binary: bool) -> String {
+    let name = &*tree.node(id).name;
+    let name = if name.is_empty() { "/" } else { name };
+    format!("{name} — {}", format_bytes(tree.node(id).size, binary))
+}
+
+fn local_center(r: &LRect) -> Pos2 {
+    Pos2::new((r.x + r.w / 2.0) as f32, (r.y + r.h / 2.0) as f32)
+}
+
+/// Picks the candidate closest to `from` in the pressed `dir`: it must lie in
+/// that half-plane, and is scored by along-axis distance plus a penalty for
+/// lateral offset (so "right" prefers the block most directly to the right).
+fn nearest_in_direction(cands: &[(NodeId, Pos2)], from: Pos2, dir: Vec2) -> Option<NodeId> {
+    cands
+        .iter()
+        .filter_map(|(id, c)| {
+            let d = *c - from;
+            let along = d.dot(dir);
+            if along <= 1.0 {
+                return None; // not in the pressed direction
+            }
+            let perp = (d - dir * along).length();
+            Some((along + 2.0 * perp, *id))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, id)| id)
+}
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let u = 1.0 - t;
+    1.0 - u * u * u
+}
+
+/// Draws a block's label: name (truncated to fit the width) plus size, and
+/// optionally its share of the parent. Text color is chosen for contrast against
+/// `fill`.
+fn draw_label(
+    painter: &egui::Painter,
+    inner: Rect,
+    node: &Node,
+    fill: Color32,
+    opts: ViewOpts,
+    tree: &Tree,
+) {
+    // Rough char budget from the width (≈6px per glyph at font size 11).
+    let max_chars = ((inner.width() - 8.0) / 6.0).floor().max(1.0) as usize;
+    let name = truncate_end(&node.name, max_chars);
+
+    let mut second = format_bytes(node.size, opts.binary);
+    if opts.show_percent {
+        let parent = tree.node(node.parent).size.max(1);
+        let pct = node.size as f64 / parent as f64 * 100.0;
+        second = format!("{second}  ({pct:.0}%)");
+    }
+
+    painter.text(
+        inner.min + Vec2::new(4.0, 3.0),
+        Align2::LEFT_TOP,
+        format!("{name}\n{second}"),
+        FontId::proportional(11.0),
+        text_color_for(fill),
+    );
+}
+
+/// Black on light fills, white on dark ones (by perceived intensity).
+fn text_color_for(fill: Color32) -> Color32 {
+    if fill.intensity() > 0.6 {
+        Color32::from_gray(20)
+    } else {
+        Color32::WHITE
+    }
+}
+
+/// Okabe–Ito colorblind-safe categorical palette (black omitted — poor for text).
+const OKABE_ITO: [(u8, u8, u8); 7] = [
+    (230, 159, 0),   // orange
+    (86, 180, 233),  // sky blue
+    (0, 158, 115),   // bluish green
+    (240, 228, 66),  // yellow
+    (0, 114, 178),   // blue
+    (213, 94, 0),    // vermillion
+    (204, 121, 167), // reddish purple
+];
+/// Viridis control points — a perceptually-uniform, colorblind-safe sequential map.
+const VIRIDIS: [(u8, u8, u8); 5] = [
+    (68, 1, 84),
+    (59, 82, 139),
+    (33, 145, 140),
+    (94, 201, 98),
+    (253, 231, 37),
+];
+
+/// Fill color for a block under the chosen [`ColorScheme`].
+fn cell_color(scheme: ColorScheme, node: &Node, rank: usize, colorblind: bool) -> Color32 {
+    match scheme {
+        ColorScheme::Rank => rank_color(rank, colorblind),
+        ColorScheme::Type => {
+            if node.is_dir {
+                folder_color()
+            } else {
+                ext_color(&ext_of(&node.name), colorblind)
+            }
+        }
+        ColorScheme::Heat => heat_color(heat_g(node.size), colorblind),
+    }
+}
+
+/// Color by size rank within the level.
+fn rank_color(rank: usize, colorblind: bool) -> Color32 {
+    if colorblind {
+        okabe_ito(rank)
+    } else {
+        // Distinct hue per rank via the golden angle; stable across levels.
+        hsv_to_color((rank as f32 * 137.508) % 360.0, 0.45, 0.72)
+    }
+}
+
+/// Neutral blue-gray for folders (both palettes).
+fn folder_color() -> Color32 {
+    hsv_to_color(210.0, 0.12, 0.62)
+}
+
+/// Color for a file extension: same type → same color.
+fn ext_color(ext: &str, colorblind: bool) -> Color32 {
+    let h = fnv1a(ext);
+    if colorblind {
+        okabe_ito(h as usize)
+    } else {
+        hsv_to_color((h % 360) as f32, 0.5, 0.74)
+    }
+}
+
+fn okabe_ito(i: usize) -> Color32 {
+    let (r, g, b) = OKABE_ITO[i % OKABE_ITO.len()];
+    Color32::from_rgb(r, g, b)
+}
+
+/// Position of a size on the heat gradient: ~1 byte → 0, ~1 TB → 1 (log scale).
+fn heat_g(size: u64) -> f32 {
+    ((size.max(1) as f64).log10() / 12.0).clamp(0.0, 1.0) as f32
+}
+
+/// Heat color for `g` in `0..=1`. Colorblind mode uses viridis; otherwise a
+/// cool-blue → warm-red hue ramp.
+fn heat_color(g: f32, colorblind: bool) -> Color32 {
+    if colorblind {
+        viridis(g)
+    } else {
+        hsv_to_color(lerp(210.0, 0.0, g), 0.55, 0.74)
+    }
+}
+
+fn viridis(g: f32) -> Color32 {
+    let g = g.clamp(0.0, 1.0);
+    let span = (VIRIDIS.len() - 1) as f32;
+    let pos = g * span;
+    let i = (pos.floor() as usize).min(VIRIDIS.len() - 2);
+    let f = pos - i as f32;
+    let (r0, g0, b0) = VIRIDIS[i];
+    let (r1, g1, b1) = VIRIDIS[i + 1];
+    let mix = |a: u8, b: u8| lerp(a as f32, b as f32, f) as u8;
+    Color32::from_rgb(mix(r0, r1), mix(g0, g1), mix(b0, b1))
+}
+
+/// FNV-1a hash of a string (used to map extensions to stable colors).
+fn fnv1a(s: &str) -> u32 {
+    let mut h: u32 = 2166136261;
+    for b in s.bytes() {
+        h = (h ^ b as u32).wrapping_mul(16777619);
+    }
+    h
+}
+
+/// Lowercased extension of a file name (`""` if none).
+fn ext_of(name: &str) -> String {
+    name.rsplit_once('.')
+        .map(|(_, e)| e)
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+/// Renders a one-line legend for the active color scheme above the map. For
+/// "By file type" it lists the biggest categories in the current folder
+/// (cached per level in `cache`); for "Heat" a size gradient; for "Rank" a
+/// short note.
+pub fn legend_ui(
+    ui: &mut egui::Ui,
+    tree: &Tree,
+    current: NodeId,
+    opts: ViewOpts,
+    cache: &mut TreemapCache,
+) {
+    if !opts.show_legend {
+        return;
+    }
+    let swatch = |ui: &mut egui::Ui, color: Color32| {
+        ui.colored_label(color, "■");
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.weak("Legend:");
+        match opts.scheme {
+            ColorScheme::Rank => {
+                ui.weak("hue = size rank (largest → smallest)");
+            }
+            ColorScheme::Type => {
+                if cache.legend.as_ref().is_none_or(|(n, _)| *n != current) {
+                    cache.legend = Some((current, top_categories(tree, current, 6)));
+                }
+                let (_, cats) = cache.legend.as_ref().expect("filled above");
+                for (cat, _) in cats {
+                    match cat {
+                        None => {
+                            swatch(ui, folder_color());
+                            ui.weak("folders");
+                        }
+                        Some(ext) => {
+                            swatch(ui, ext_color(ext, opts.colorblind));
+                            ui.weak(if ext.is_empty() {
+                                "(no ext)".to_string()
+                            } else {
+                                format!(".{ext}")
+                            });
+                        }
+                    }
+                }
+            }
+            ColorScheme::Heat => {
+                ui.weak("small");
+                for i in 0..12 {
+                    swatch(ui, heat_color(i as f32 / 11.0, opts.colorblind));
+                }
+                ui.weak("large");
+            }
+        }
+    });
+}
+
+/// Top `n` categories in `current`'s direct children by aggregate size:
+/// `None` = folders, `Some(ext)` = files with that extension.
+fn top_categories(tree: &Tree, current: NodeId, n: usize) -> LegendCats {
+    use std::collections::HashMap;
+    let mut by_cat: HashMap<Option<String>, u64> = HashMap::new();
+    for c in tree.children(current) {
+        let node = tree.node(c);
+        if node.size == 0 {
+            continue;
+        }
+        let key = if node.is_dir {
+            None
+        } else {
+            Some(ext_of(&node.name))
+        };
+        *by_cat.entry(key).or_default() += node.size;
+    }
+    let mut v: Vec<(Option<String>, u64)> = by_cat.into_iter().collect();
+    v.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
+    v.truncate(n);
+    v
+}
+
+fn lighten(c: Color32) -> Color32 {
+    let blend = |v: u8| ((v as u16 + 255) / 2) as u8;
+    Color32::from_rgb(blend(c.r()), blend(c.g()), blend(c.b()))
+}
+
+fn hsv_to_color(h: f32, s: f32, v: f32) -> Color32 {
+    let c = v * s;
+    let h2 = h / 60.0;
+    let x = c * (1.0 - (h2 % 2.0 - 1.0).abs());
+    let (r1, g1, b1) = match h2 as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = v - c;
+    Color32::from_rgb(
+        ((r1 + m) * 255.0) as u8,
+        ((g1 + m) * 255.0) as u8,
+        ((b1 + m) * 255.0) as u8,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nearest_in_direction_picks_the_aligned_neighbor() {
+        let from = Pos2::new(0.0, 0.0);
+        let cands = vec![
+            (1, Pos2::new(10.0, 0.0)),  // directly right
+            (2, Pos2::new(10.0, 40.0)), // right but far off-axis
+            (3, Pos2::new(-10.0, 0.0)), // left (wrong direction)
+        ];
+        assert_eq!(nearest_in_direction(&cands, from, Vec2::RIGHT), Some(1));
+        assert_eq!(nearest_in_direction(&cands, from, Vec2::LEFT), Some(3));
+        assert_eq!(nearest_in_direction(&cands, from, Vec2::UP), None);
+    }
+
+    #[test]
+    fn viridis_hits_its_endpoints() {
+        assert_eq!(viridis(0.0), Color32::from_rgb(68, 1, 84));
+        assert_eq!(viridis(1.0), Color32::from_rgb(253, 231, 37));
+    }
+
+    #[test]
+    fn okabe_ito_palette_cycles() {
+        assert_eq!(okabe_ito(0), okabe_ito(OKABE_ITO.len()));
+        assert_ne!(okabe_ito(0), okabe_ito(1));
+    }
+
+    #[test]
+    fn ext_of_lowercases_and_defaults_empty() {
+        assert_eq!(ext_of("Photo.JPG"), "jpg");
+        assert_eq!(ext_of("README"), "");
+    }
+}
