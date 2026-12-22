@@ -32,15 +32,13 @@ pub fn show(ui: &mut egui::Ui, tree: &Tree, current: NodeId) -> Option<NodeId> {
     let mut nav = None;
 
     ui.horizontal(|ui| {
-        if current != tree.root() {
-            if ui
-                .button(icons::ARROW_UP)
-                .on_hover_text("Up one level")
-                .clicked()
-            {
-                nav = Some(tree.node(current).parent);
-            }
-            ui.separator();
+        // Disabled rather than hidden at the root, so the path does not jump.
+        if ui
+            .add_enabled(current != tree.root(), egui::Button::new(icons::ARROW_UP))
+            .on_hover_text("Up one level (Backspace)")
+            .clicked()
+        {
+            nav = Some(tree.node(current).parent);
         }
 
         for (i, &id) in chain.iter().enumerate() {

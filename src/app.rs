@@ -4,9 +4,10 @@ use crate::actions::TrashOutcome;
 use crate::model::{NodeId, Tree};
 use crate::scan::{ScanHandle, ScanUpdate, spawn_scan};
 use crate::ui::treemap::{ColorScheme, SelectAction, ViewOpts};
-use crate::ui::{breadcrumbs, icons, treemap};
-use crate::util::{contains_ignore_case, format_bytes, truncate_end, truncate_middle};
-use crate::volumes::{self, Volume};
+use crate::ui::{breadcrumbs, icons, style, treemap};
+use crate::util::{contains_ignore_case, format_bytes, format_count, truncate_middle};
+use crate::volumes::{self, VolumeMonitor};
+use crossbeam_channel::TryRecvError;
 use eframe::egui::{self, Color32};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -24,8 +25,8 @@ const TOP_FILES: usize = 30;
 const SEARCH_CAP: usize = 300;
 /// Refresh interval for the scanned volume's free/used numbers.
 const VOLUME_REFRESH: Duration = Duration::from_secs(5);
-/// How long the "Disk…" menu volume list stays cached (the menu body runs
-/// every frame while the menu is open).
+/// Refresh interval for the volume list while the "Disk…" menu is open (its
+/// body runs every frame).
 const VOLUMES_MENU_TTL: Duration = Duration::from_secs(2);
 
 /// Light/dark preference; `System` follows the OS.
@@ -88,8 +89,9 @@ pub struct FoldarionApp {
     /// Cached search results and the query they were computed for.
     search_for: String,
     search_results: Vec<NodeId>,
-    /// Cached volume list for the "Disk…" menu (see [`Self::volumes_cached`]).
-    volumes_cache: Option<(Instant, Vec<Volume>)>,
+    /// Mounted volumes, read in the background (the "Disk…" menu and the
+    /// free/used indicator).
+    volumes: VolumeMonitor,
 }
 
 #[derive(Default)]
@@ -110,11 +112,6 @@ enum AppState {
         skipped: u64,
         /// Block selected by click/keyboard, shown in the details panel.
         selected: Option<NodeId>,
-        /// Volume the scanned root lives on (for the free/used indicator).
-        volume: Option<Volume>,
-        /// When `volume` was last refreshed; it is re-read periodically so the
-        /// free-space numbers do not go stale during a long session.
-        volume_checked: Instant,
         /// The largest files in the tree (side panel), computed once at load.
         top: Vec<NodeId>,
     },
@@ -141,8 +138,8 @@ impl FoldarionApp {
     /// Builds the app, restoring persisted preferences (last folder, theme, color
     /// scheme) from storage.
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        // Register the bundled Tabler icon font (used throughout the UI).
-        crate::ui::icons::install(&cc.egui_ctx);
+        // Register the bundled icon font and the light/dark themes.
+        style::install(&cc.egui_ctx);
 
         let storage = cc.storage;
         let get = |key: &str| storage.and_then(|s| s.get_string(key));
@@ -176,6 +173,10 @@ impl FoldarionApp {
         self.search.clear();
         self.search_for.clear();
         self.search_results.clear();
+        // Node ids are only meaningful within one tree, and the root is always
+        // id 0: a cache carried over to the new tree would look valid while
+        // holding ids from the old one.
+        self.treemap_cache = treemap::TreemapCache::default();
         let handle = spawn_scan(root.clone());
         self.state = AppState::Scanning {
             handle,
@@ -198,7 +199,18 @@ impl FoldarionApp {
         };
 
         let mut next: Option<AppState> = None;
-        while let Ok(msg) = handle.rx.try_recv() {
+        loop {
+            let msg = match handle.rx.try_recv() {
+                Ok(msg) => msg,
+                Err(TryRecvError::Empty) => break,
+                // Every normal exit of the scan thread sends a final message
+                // first, so a closed channel means the thread panicked.
+                Err(TryRecvError::Disconnected) => {
+                    self.last_error = Some("The scan stopped unexpectedly".into());
+                    next = Some(AppState::Idle);
+                    break;
+                }
+            };
             match msg {
                 ScanUpdate::Progress {
                     files: f,
@@ -209,15 +221,12 @@ impl FoldarionApp {
                 }
                 ScanUpdate::Done { tree, skipped } => {
                     let root = tree.root();
-                    let volume = volumes::containing(&tree.root_path);
                     let top = largest_files(&tree, TOP_FILES);
                     next = Some(AppState::Loaded {
                         tree,
                         current: root,
                         skipped,
                         selected: None,
-                        volume,
-                        volume_checked: Instant::now(),
                         top,
                     });
                     break;
@@ -244,35 +253,14 @@ impl FoldarionApp {
         }
     }
 
-    /// Refreshes the free/used numbers of the scanned volume every few seconds
-    /// (they go stale as other processes write to the disk). Runs on frames
-    /// only — which is exactly when the numbers are visible.
-    fn refresh_volume(&mut self) {
-        if let AppState::Loaded {
-            tree,
-            volume,
-            volume_checked,
-            ..
-        } = &mut self.state
-            && volume_checked.elapsed() >= VOLUME_REFRESH
-        {
-            *volume_checked = Instant::now();
-            *volume = volumes::containing(&tree.root_path);
+    /// Picks up new volume data and, while a tree is shown, keeps its free/used
+    /// numbers fresh (they go stale as other processes write to the disk). Runs
+    /// on frames only — which is exactly when the numbers are visible.
+    fn update_volumes(&mut self, ctx: &egui::Context) {
+        self.volumes.poll();
+        if matches!(self.state, AppState::Loaded { .. }) {
+            self.volumes.refresh(ctx, VOLUME_REFRESH);
         }
-    }
-
-    /// Mounted volumes for the "Disk…" menu, re-enumerated at most every
-    /// [`VOLUMES_MENU_TTL`] — the menu closure runs every frame while the menu
-    /// is open, and enumerating volumes is not free.
-    fn volumes_cached(&mut self) -> &[Volume] {
-        if self
-            .volumes_cache
-            .as_ref()
-            .is_none_or(|(at, _)| at.elapsed() > VOLUMES_MENU_TTL)
-        {
-            self.volumes_cache = Some((Instant::now(), volumes::list()));
-        }
-        &self.volumes_cache.as_ref().expect("filled above").1
     }
 
     /// Recomputes the cached search results when the query changed.
@@ -293,9 +281,17 @@ impl FoldarionApp {
         self.search_results = res;
     }
 
-    /// Top toolbar: actions only (folder/disk pickers, the state-contextual
-    /// button, the View menu, search), wrapped so the row never overflows on a
-    /// narrow window. Result/status info lives in the bottom status bar.
+    /// Opens the native folder dialog, starting at the last scanned folder.
+    fn pick_folder(&self) -> Option<PathBuf> {
+        let mut picker = rfd::FileDialog::new();
+        if let Some(dir) = &self.last_dir {
+            picker = picker.set_directory(dir);
+        }
+        picker.pick_folder()
+    }
+
+    /// Top toolbar: folder/disk pickers, rescan and the View menu on the left,
+    /// search on the right. Result/status info lives in the bottom status bar.
     fn toolbar_ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -306,22 +302,23 @@ impl FoldarionApp {
         search: &mut String,
     ) {
         let binary = opts.binary;
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
             if ui
-                .button(format!("{} Choose folder…", icons::FOLDER_OPEN))
+                .add(style::primary_button(format!(
+                    "{} Choose folder…",
+                    icons::FOLDER_OPEN
+                )))
                 .clicked()
             {
-                let mut picker = rfd::FileDialog::new();
-                if let Some(dir) = &self.last_dir {
-                    picker = picker.set_directory(dir);
-                }
-                if let Some(dir) = picker.pick_folder() {
-                    act.scan = Some(dir);
-                }
+                act.scan = self.pick_folder();
             }
             // Whole-disk picker: lists mounted volumes with free/total space.
             ui.menu_button(format!("{} Disk…", icons::DISK), |ui| {
-                let vols = self.volumes_cached();
+                self.volumes.refresh(ui.ctx(), VOLUMES_MENU_TTL);
+                let Some(vols) = self.volumes.volumes() else {
+                    ui.weak("Loading…");
+                    return;
+                };
                 if vols.is_empty() {
                     ui.label("No volumes found");
                 }
@@ -338,47 +335,25 @@ impl FoldarionApp {
                     }
                 }
             });
-
-            // Primary action contextual to the current state.
-            match &self.state {
-                AppState::Idle => {
-                    if let Some(dir) = self.last_dir.clone() {
-                        let name = truncate_middle(&dir.display().to_string(), 32);
-                        if ui
-                            .button(format!("{} Rescan {name}", icons::REFRESH))
-                            .on_hover_text(dir.display().to_string())
-                            .clicked()
-                        {
-                            act.scan = Some(dir);
-                        }
-                    }
-                }
-                AppState::Scanning { handle, .. } => {
-                    if ui.button(format!("{} Cancel", icons::CANCEL)).clicked() {
-                        handle.cancel();
-                    }
-                }
-                AppState::Loaded { tree, .. } => {
-                    if ui.button(format!("{} Rescan", icons::REFRESH)).clicked() {
-                        act.scan = Some(tree.root_path.clone());
-                    }
-                }
+            if let AppState::Loaded { tree, .. } = &self.state
+                && ui.button(format!("{} Rescan", icons::REFRESH)).clicked()
+            {
+                act.scan = Some(tree.root_path.clone());
             }
 
-            ui.separator();
             // View options: color scheme, theme, labels, draw threshold.
             ui.menu_button(format!("View {}", icons::CARET_DOWN), |ui| {
-                ui.label("Color scheme");
+                ui.weak("Color scheme");
                 for s in ColorScheme::ALL {
                     ui.radio_value(&mut opts.scheme, s, s.label());
                 }
                 ui.separator();
-                ui.label("Theme");
+                ui.weak("Theme");
                 for t in ThemePref::ALL {
                     ui.radio_value(theme, t, t.label());
                 }
                 ui.separator();
-                ui.label("Units");
+                ui.weak("Units");
                 ui.radio_value(&mut opts.binary, true, "Binary (GiB)");
                 ui.radio_value(&mut opts.binary, false, "Decimal (GB)");
                 ui.separator();
@@ -389,98 +364,103 @@ impl FoldarionApp {
                 ui.separator();
                 ui.add(egui::Slider::new(&mut opts.min_side, 2.0..=24.0).text("Min block px"));
             });
-            // Show the active color scheme so it is visible without opening the menu.
-            ui.weak(opts.scheme.label());
 
             // Search only makes sense once a tree is loaded.
             if matches!(self.state, AppState::Loaded { .. }) {
-                ui.separator();
-                ui.label(icons::SEARCH);
-                ui.add(
-                    egui::TextEdit::singleline(search)
-                        .hint_text("search name…")
-                        .desired_width(150.0),
-                );
-                if !search.is_empty()
-                    && ui
-                        .button(icons::CLEAR)
-                        .on_hover_text("Clear search")
-                        .clicked()
-                {
-                    search.clear();
-                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !search.is_empty()
+                        && ui
+                            .button(icons::CLEAR)
+                            .on_hover_text("Clear search")
+                            .clicked()
+                    {
+                        search.clear();
+                    }
+                    // Explicit id: the clear button comes and goes before the
+                    // field, and a positional id would lose focus with it.
+                    let field = ui.add(
+                        egui::TextEdit::singleline(search)
+                            .id_salt("search")
+                            .hint_text("Search by name")
+                            .margin(egui::Margin::symmetric(8, 5))
+                            .desired_width((ui.available_width() - 32.0).clamp(60.0, 200.0)),
+                    );
+                    // Enter ends the edit and drops focus within this same frame,
+                    // so the treemap's focus guard would not stop it from also
+                    // drilling into the selection: swallow the key here.
+                    if field.lost_focus() {
+                        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                    }
+                    ui.weak(icons::SEARCH);
+                });
             }
         });
     }
 
-    /// Bottom status bar: scan/result info, wrapped so it never clips; errors
-    /// (failed scan, failed trash, …) are appended in every state.
+    /// Bottom status bar: the current folder's totals on the left, disk usage on
+    /// the right; errors (failed scan, failed trash, …) show in every state.
     fn status_ui(&self, ui: &mut egui::Ui, binary: bool) {
-        ui.horizontal_wrapped(|ui| {
-            match &self.state {
-                AppState::Idle => {
-                    ui.label("Select a folder to scan");
-                }
-                AppState::Scanning {
-                    files,
-                    current,
-                    started,
-                    ..
-                } => {
-                    ui.label(scanning_stats(*files, *started));
-                    ui.separator();
-                    ui.weak(truncate_middle(&current.display().to_string(), 50));
-                }
-                AppState::Loaded {
-                    tree,
-                    current,
-                    skipped,
-                    volume,
-                    ..
-                } => {
-                    // Items in the *current* folder (direct entries), not the
-                    // whole tree — the whole-tree count is on hover.
-                    let here = tree.children(*current).count();
-                    ui.label(format!("{here} items here"))
-                        .on_hover_text(format!("{} entries in the whole tree", tree.len()));
-                    ui.separator();
-                    ui.label(format!(
-                        "Size: {}",
-                        format_bytes(tree.node(*current).size, binary)
-                    ));
-                    if let Some(v) = volume {
-                        ui.separator();
-                        ui.weak(format!(
-                            "{} {} free / {}",
-                            icons::VOLUME,
-                            format_bytes(v.available, binary),
-                            format_bytes(v.total, binary),
-                        ))
-                        .on_hover_text(format!(
-                            "Volume {}: {} used of {}",
-                            v.mount_point.display(),
-                            format_bytes(v.used(), binary),
-                            format_bytes(v.total, binary),
-                        ));
-                    }
-                    if *skipped > 0 {
-                        ui.separator();
-                        ui.colored_label(
-                            Color32::from_rgb(210, 160, 60),
-                            format!("{} {skipped} skipped", icons::WARNING),
-                        )
-                        .on_hover_text(
-                            "Some entries could not be read (no access); their \
-                             sizes are missing, so totals may be under-counted.",
-                        );
-                    }
-                }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // An error needs the room more than the disk usage does.
+            if self.last_error.is_none()
+                && let AppState::Loaded { tree, .. } = &self.state
+                && let Some(v) =
+                    volumes::containing(self.volumes.volumes().unwrap_or_default(), &tree.root_path)
+            {
+                let details = format!(
+                    "Volume {}: {} used of {}",
+                    v.mount_point.display(),
+                    format_bytes(v.used(), binary),
+                    format_bytes(v.total, binary),
+                );
+                ui.weak(format!(
+                    "{} free of {}",
+                    format_bytes(v.available, binary),
+                    format_bytes(v.total, binary),
+                ))
+                .on_hover_text(&details);
+                let used = v.used() as f32 / v.total.max(1) as f32;
+                style::meter(ui, used, 72.0).on_hover_text(&details);
+                ui.weak(icons::VOLUME);
             }
-            if let Some(err) = &self.last_error {
-                ui.separator();
-                ui.colored_label(Color32::from_rgb(220, 80, 80), err);
-            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                self.status_left_ui(ui, binary);
+            });
         });
+    }
+
+    fn status_left_ui(&self, ui: &mut egui::Ui, binary: bool) {
+        match &self.state {
+            AppState::Idle if self.last_error.is_none() => {
+                ui.weak("Ready");
+            }
+            AppState::Idle => {}
+            AppState::Scanning { .. } => {
+                ui.weak("Scanning — press Esc to cancel");
+            }
+            AppState::Loaded { tree, skipped, .. } => {
+                // The whole scan; the current folder is in the details panel.
+                ui.label(format!(
+                    "Total: {} in {} entries",
+                    format_bytes(tree.node(tree.root()).size, binary),
+                    format_count(tree.len() as u64)
+                ));
+                if *skipped > 0 {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        format!("{} {} skipped", icons::WARNING, format_count(*skipped)),
+                    )
+                    .on_hover_text(
+                        "Some entries could not be read (no access); their \
+                         sizes are missing, so totals may be under-counted.",
+                    );
+                }
+            }
+        }
+        if let Some(err) = &self.last_error {
+            let text = egui::RichText::new(err).color(ui.visuals().error_fg_color);
+            ui.add(egui::Label::new(text).truncate()).on_hover_text(err);
+        }
     }
 
     /// Details panel, always present in `Loaded` (shows the current folder when
@@ -496,9 +476,12 @@ impl FoldarionApp {
         {
             let sel = selected.unwrap_or(*current);
             let is_selection = selected.is_some();
-            egui::Panel::bottom("details").show_inside(ui, |ui| {
-                details_panel(ui, tree, *current, sel, is_selection, binary);
-            });
+            let frame = style::bar_frame(ui);
+            egui::Panel::bottom("details")
+                .frame(frame)
+                .show_inside(ui, |ui| {
+                    details_panel(ui, tree, sel, is_selection, binary);
+                });
         }
     }
 
@@ -515,43 +498,51 @@ impl FoldarionApp {
         if !show_top && !searching {
             return;
         }
-        let AppState::Loaded { tree, top, .. } = &self.state else {
+        let AppState::Loaded {
+            tree,
+            top,
+            selected,
+            ..
+        } = &self.state
+        else {
             return;
         };
+        let frame = style::bar_frame(ui);
         egui::Panel::right("side")
-            .default_size(240.0)
+            .frame(frame)
+            .default_size(250.0)
             .resizable(true)
             .size_range(160.0..=460.0)
             .show_inside(ui, |ui| {
                 let (title, ids): (String, &[NodeId]) = if searching {
-                    (
-                        format!("Search — {} results", self.search_results.len()),
-                        &self.search_results,
-                    )
+                    // The list is capped, so a full one may be missing matches.
+                    let n = self.search_results.len();
+                    let more = if n >= SEARCH_CAP { "+" } else { "" };
+                    (format!("Found: {n}{more}"), &self.search_results)
                 } else {
                     ("Largest files".to_string(), top.as_slice())
                 };
-                ui.heading(title);
-                ui.separator();
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    // The name budget adapts to the (resizable) panel width:
-                    // ≈6.5 px per char at the default font, minus room for the
-                    // size column.
-                    let cols = (ui.available_width() / 6.5) as usize;
-                    for &id in ids {
-                        let node = tree.node(id);
-                        let size = format_bytes(node.size, binary);
-                        let budget = cols.saturating_sub(size.chars().count() + 5).max(8);
-                        let label = format!("{}  —  {}", truncate_end(&node.name, budget), size);
-                        if ui
-                            .add(egui::Label::new(label).sense(egui::Sense::click()))
-                            .on_hover_text(tree.path_of(id).display().to_string())
-                            .clicked()
-                        {
-                            act.reveal = Some(id);
+                ui.label(egui::RichText::new(title).size(15.0).strong());
+                ui.add_space(2.0);
+                if ids.is_empty() {
+                    ui.weak(if searching { "No matches" } else { "No files" });
+                }
+                // Bars are relative to the biggest (first) entry.
+                let max = ids.first().map_or(1, |&id| tree.node(id).size.max(1));
+                egui::ScrollArea::vertical()
+                    .auto_shrink(false)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        for &id in ids {
+                            let share = tree.node(id).size as f32 / max as f32;
+                            if item_row(ui, tree, id, share, *selected == Some(id), binary)
+                                .on_hover_text(tree.path_of(id).display().to_string())
+                                .clicked()
+                            {
+                                act.reveal = Some(id);
+                            }
                         }
-                    }
-                });
+                    });
             });
     }
 
@@ -571,6 +562,10 @@ impl FoldarionApp {
         } else {
             self.search_results.iter().copied().collect()
         };
+        if matches!(self.state, AppState::Idle) {
+            egui::CentralPanel::default().show_inside(ui, |ui| self.welcome_ui(ui, act));
+            return;
+        }
         let treemap_cache = &mut self.treemap_cache;
         egui::CentralPanel::default().show_inside(ui, |ui| match &self.state {
             AppState::Loaded {
@@ -587,38 +582,68 @@ impl FoldarionApp {
                 act.trash = action.trash;
             }
             AppState::Scanning {
+                handle,
                 files,
                 current,
                 started,
-                ..
             } => {
                 ui.vertical_centered(|ui| {
-                    ui.add_space(ui.available_height() * 0.4);
-                    ui.add(egui::Spinner::new().size(28.0));
-                    ui.add_space(8.0);
-                    ui.heading("Scanning…");
-                    ui.label(scanning_stats(*files, *started));
-                    // Total is unknown up front, so the bar is indeterminate
-                    // (animated) rather than showing a fake percentage.
-                    ui.add(
-                        egui::ProgressBar::new(0.0)
-                            .animate(true)
-                            .desired_width(320.0),
+                    ui.add_space(ui.available_height() * 0.32);
+                    ui.add(egui::Spinner::new().size(36.0).color(style::ACCENT));
+                    ui.add_space(12.0);
+                    ui.label(
+                        egui::RichText::new(format!("{} files", format_count(*files)))
+                            .size(26.0)
+                            .strong(),
                     );
+                    ui.label(scanning_stats(*files, *started));
                     ui.add_space(4.0);
                     ui.weak(truncate_middle(&current.display().to_string(), 70));
+                    ui.add_space(14.0);
+                    if ui.button(format!("{} Cancel", icons::CANCEL)).clicked() {
+                        handle.cancel();
+                    }
                 });
             }
-            AppState::Idle => {
-                ui.centered_and_justified(|ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.label(egui::RichText::new(icons::EMPTY).size(48.0));
-                        ui.add_space(6.0);
-                        ui.heading("Foldarion");
-                        ui.label("Choose a folder or disk to scan — or drag a folder here.");
-                    });
-                });
+            AppState::Idle => {}
+        });
+    }
+
+    /// Start screen: what to do first, plus the gestures that are otherwise
+    /// hard to discover.
+    fn welcome_ui(&self, ui: &mut egui::Ui, act: &mut FrameActions) {
+        ui.vertical_centered(|ui| {
+            ui.add_space(ui.available_height() * 0.2);
+            ui.label(
+                egui::RichText::new(icons::EMPTY)
+                    .size(64.0)
+                    .color(style::ACCENT),
+            );
+            ui.label(
+                egui::RichText::new("See what takes up your disk")
+                    .size(24.0)
+                    .strong(),
+            );
+            ui.weak("Choose a folder or a disk, or drop a folder into this window.");
+            ui.add_space(14.0);
+            let choose = format!("{} Choose folder…", icons::FOLDER_OPEN);
+            if ui.add(style::primary_button(choose)).clicked() {
+                act.scan = self.pick_folder();
             }
+            if let Some(dir) = &self.last_dir {
+                let path = dir.display().to_string();
+                let label = format!(
+                    "{} Scan again: {}",
+                    icons::REFRESH,
+                    truncate_middle(&path, 44)
+                );
+                if ui.button(label).on_hover_text(path).clicked() {
+                    act.scan = Some(dir.clone());
+                }
+            }
+            ui.add_space(28.0);
+            ui.weak("On the map: double-click opens a folder, Backspace goes back up,");
+            ui.weak("right-click shows actions, arrow keys move the selection.");
         });
     }
 
@@ -685,8 +710,6 @@ impl FoldarionApp {
             tree,
             selected,
             top,
-            volume,
-            volume_checked,
             ..
         } = &mut self.state
         else {
@@ -695,9 +718,8 @@ impl FoldarionApp {
         tree.detach(id);
         *selected = None;
         *top = largest_files(tree, TOP_FILES);
-        // The freed space should show up in the volume indicator right away.
-        *volume = volumes::containing(&tree.root_path);
-        *volume_checked = Instant::now();
+        // Re-read the free/used numbers without waiting for the usual interval.
+        self.volumes.invalidate();
         // Cached layout and search results refer to the pre-detach tree.
         self.treemap_cache.invalidate();
         self.search_for.clear();
@@ -732,7 +754,7 @@ impl eframe::App for FoldarionApp {
     /// was requested) — poll the scanner channel here, without drawing.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_scan(ctx);
-        self.refresh_volume();
+        self.update_volumes(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -768,16 +790,19 @@ impl eframe::App for FoldarionApp {
             act.scan = Some(dir);
         }
 
-        egui::Panel::top("toolbar").show_inside(ui, |ui| {
-            self.toolbar_ui(
-                ui,
-                &mut act,
-                &mut opts,
-                &mut theme,
-                &mut show_top,
-                &mut search,
-            );
-        });
+        let bar = style::bar_frame(ui);
+        egui::Panel::top("toolbar")
+            .frame(bar)
+            .show_inside(ui, |ui| {
+                self.toolbar_ui(
+                    ui,
+                    &mut act,
+                    &mut opts,
+                    &mut theme,
+                    &mut show_top,
+                    &mut search,
+                );
+            });
 
         // Apply theme (may have changed in the View menu this frame).
         ui.ctx().set_theme(theme.preference());
@@ -785,18 +810,23 @@ impl eframe::App for FoldarionApp {
         self.update_search(&search);
 
         if let AppState::Loaded { tree, current, .. } = &self.state {
-            egui::Panel::top("breadcrumbs").show_inside(ui, |ui| {
-                if let Some(target) = breadcrumbs::show(ui, tree, *current) {
-                    act.drill = Some(target);
-                }
-            });
+            egui::Panel::top("breadcrumbs")
+                .frame(bar)
+                .show_inside(ui, |ui| {
+                    if let Some(target) = breadcrumbs::show(ui, tree, *current) {
+                        act.drill = Some(target);
+                    }
+                });
         }
 
         // Status bar first among the bottom panels so it pins to the bottom edge.
-        egui::Panel::bottom("status").show_inside(ui, |ui| self.status_ui(ui, opts.binary));
+        egui::Panel::bottom("status")
+            .frame(bar)
+            .show_inside(ui, |ui| self.status_ui(ui, opts.binary));
         self.details_ui(ui, opts.binary);
         self.side_panel_ui(ui, &mut act, opts.binary, show_top, &search);
         self.central_ui(ui, &mut act, opts, &search);
+        drop_overlay(ui);
 
         // Esc: cancel a running scan, or clear the selection when loaded.
         if esc {
@@ -814,13 +844,15 @@ impl eframe::App for FoldarionApp {
             act.drill = Some(tree.node(*current).parent);
         }
 
-        self.apply_actions(act);
-
-        // Write view controls back (they may have changed in the toolbar).
+        // Write view controls back (they may have changed in the toolbar). Must
+        // precede `apply_actions`, which may reset some of them (a new scan
+        // clears the search).
         self.opts = opts;
         self.theme = theme;
         self.show_top = show_top;
         self.search = search;
+
+        self.apply_actions(act);
     }
 }
 
@@ -866,7 +898,7 @@ fn search_nodes(tree: &Tree, query_lower: &str, cap: usize) -> Vec<NodeId> {
     out
 }
 
-/// One-line scan progress: file count, throughput, and elapsed time.
+/// Scan throughput and elapsed time.
 fn scanning_stats(files: u64, started: Instant) -> String {
     let elapsed = started.elapsed().as_secs_f64();
     let rate = if elapsed > 0.0 {
@@ -874,56 +906,354 @@ fn scanning_stats(files: u64, started: Instant) -> String {
     } else {
         0.0
     };
-    format!("{files} files • {rate:.0} files/s • {elapsed:.1}s")
+    format!("{} files/s · {elapsed:.0} s", format_count(rate as u64))
+}
+
+/// Highlights the window while something is dragged over it.
+fn drop_overlay(ui: &egui::Ui) {
+    if ui.ctx().input(|i| i.raw.hovered_files.is_empty()) {
+        return;
+    }
+    let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop_overlay"));
+    let painter = ui.ctx().layer_painter(layer);
+    let rect = ui.ctx().content_rect();
+    painter.rect_filled(rect, 0.0, Color32::from_black_alpha(225));
+    painter.rect_stroke(
+        rect.shrink(12.0),
+        10.0,
+        egui::Stroke::new(3.0, style::ACCENT),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "Drop a folder to scan it",
+        egui::FontId::proportional(24.0),
+        Color32::WHITE,
+    );
+}
+
+/// A clickable side-panel row: name on the left, size on the right, over a bar
+/// showing `share` of the biggest entry.
+fn item_row(
+    ui: &mut egui::Ui,
+    tree: &Tree,
+    id: NodeId,
+    share: f32,
+    selected: bool,
+    binary: bool,
+) -> egui::Response {
+    use egui::text::{LayoutJob, TextWrapping};
+
+    let node = tree.node(id);
+    let size = egui::vec2(ui.available_width(), 26.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let bytes = format_bytes(node.size, binary);
+    response.widget_info(|| {
+        let text = format!("{} {bytes}", node.name);
+        egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, text)
+    });
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+
+    let visuals = ui.visuals();
+    let painter = ui.painter();
+    let mut bar = rect;
+    bar.set_width(rect.width() * share.clamp(0.0, 1.0));
+    painter.rect_filled(bar, 4.0, style::ACCENT.gamma_multiply(0.22));
+    if response.hovered() || response.has_focus() {
+        painter.rect_filled(rect, 4.0, visuals.text_color().gamma_multiply(0.09));
+    }
+    if selected {
+        let stroke = egui::Stroke::new(1.5, style::ACCENT);
+        painter.rect_stroke(rect, 4.0, stroke, egui::StrokeKind::Inside);
+    }
+
+    let area = rect.shrink2(egui::vec2(8.0, 0.0));
+    let line = |text: String, color: Color32, width: f32| {
+        let mut job = LayoutJob::simple_singleline(text, egui::FontId::proportional(13.0), color);
+        job.wrap = TextWrapping::truncate_at_width(width);
+        painter.layout_job(job)
+    };
+    let bytes = line(bytes, visuals.weak_text_color(), f32::INFINITY);
+    let name = if node.name.is_empty() {
+        "/"
+    } else {
+        &*node.name
+    };
+    let name_width = (area.width() - bytes.size().x - 10.0).max(0.0);
+    let name = line(name.to_owned(), visuals.text_color(), name_width);
+    let y = |galley: &egui::Galley| rect.center().y - galley.size().y / 2.0;
+    let name_pos = egui::pos2(area.min.x, y(&name));
+    let bytes_pos = egui::pos2(area.max.x - bytes.size().x, y(&bytes));
+    painter.galley(name_pos, name, Color32::PLACEHOLDER);
+    painter.galley(bytes_pos, bytes, Color32::PLACEHOLDER);
+    response
 }
 
 /// Bottom panel with details of `sel`. When nothing is selected the app passes
 /// the current folder (`is_selection == false`), so the panel is always present
 /// and the map does not resize on select/deselect.
-fn details_panel(
-    ui: &mut egui::Ui,
-    tree: &Tree,
-    current: NodeId,
-    sel: NodeId,
-    is_selection: bool,
-    binary: bool,
-) {
+fn details_panel(ui: &mut egui::Ui, tree: &Tree, sel: NodeId, is_selection: bool, binary: bool) {
     let node = tree.node(sel);
-    let parent_size = tree.node(node.parent).size.max(1);
-    let current_size = tree.node(current).size.max(1);
-    let root_size = tree.node(tree.root()).size.max(1);
-    let share = |part: u64, whole: u64| part as f64 / whole as f64 * 100.0;
+    let right = egui::Layout::right_to_left(egui::Align::Center);
+    let left = egui::Layout::left_to_right(egui::Align::Center);
+    let row = egui::vec2(ui.available_width(), 20.0);
 
-    ui.horizontal(|ui| {
-        ui.strong(if node.is_dir {
-            icons::FOLDER
-        } else {
-            icons::FILE
-        });
-        let name = &*node.name;
-        ui.strong(if name.is_empty() { "/" } else { name });
-        ui.separator();
-        ui.label(format_bytes(node.size, binary));
+    // Name on the left, size on the right; the name gives way when space is short.
+    ui.allocate_ui_with_layout(row, right, |ui| {
+        ui.label(
+            egui::RichText::new(format_bytes(node.size, binary))
+                .size(15.0)
+                .strong(),
+        );
         if node.is_dir {
-            ui.separator();
-            ui.weak(format!("{} items", tree.children(sel).count()));
+            let items = tree.children(sel).count() as u64;
+            ui.weak(format!("{} items", format_count(items)));
+        }
+        ui.with_layout(left, |ui| {
+            let icon = if node.is_dir {
+                icons::FOLDER
+            } else {
+                icons::FILE
+            };
+            let name = if node.name.is_empty() {
+                "/"
+            } else {
+                &*node.name
+            };
+            let text = egui::RichText::new(format!("{icon} {name}")).size(15.0);
+            ui.add(egui::Label::new(text.strong()).truncate());
+        });
+    });
+
+    // Path on the left; shares on the right (one if the parent is the root).
+    let root = tree.root();
+    let mut shares: Vec<(&str, NodeId)> = Vec::new();
+    if sel != root {
+        shares.push(("of total", root));
+        if node.parent != root {
+            shares.push(("of parent", node.parent));
+        }
+    }
+    ui.allocate_ui_with_layout(row, right, |ui| {
+        for (label, whole) in shares {
+            let share = node.size as f64 / tree.node(whole).size.max(1) as f64;
+            ui.weak(label);
+            ui.label(format!("{:.1}%", share * 100.0));
+            style::meter(ui, share as f32, 48.0);
         }
         if !is_selection {
-            ui.weak("· click a block for details");
+            ui.weak("Click a block for details");
         }
+        ui.with_layout(left, |ui| {
+            let path = tree.path_of(sel).display().to_string();
+            ui.add(egui::Label::new(egui::RichText::new(&path).weak()).truncate())
+                .on_hover_text(path);
+        });
     });
-    ui.horizontal(|ui| {
-        ui.weak(truncate_middle(
-            &tree.path_of(sel).display().to_string(),
-            90,
-        ));
-    });
-    ui.horizontal(|ui| {
-        ui.weak(format!(
-            "Share — parent: {:.1}%   level: {:.1}%   root: {:.1}%",
-            share(node.size, parent_size),
-            share(node.size, current_size),
-            share(node.size, root_size),
-        ));
-    });
+}
+
+#[cfg(test)]
+mod tests {
+    //! Whole-app regression tests: frames are run headlessly through egui.
+
+    use super::*;
+    use eframe::App;
+    use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
+    use std::path::Path;
+
+    struct Harness {
+        ctx: egui::Context,
+        app: FoldarionApp,
+    }
+
+    impl Harness {
+        /// An app that has scanned `root` and drawn a few frames of it.
+        fn loaded(root: &Path) -> Self {
+            let ctx = egui::Context::default();
+            icons::install(&ctx);
+            let mut h = Self {
+                ctx,
+                app: FoldarionApp::default(),
+            };
+            h.scan(root);
+            h
+        }
+
+        fn scan(&mut self, root: &Path) {
+            self.app.start_scan(root.to_path_buf());
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while matches!(self.app.state, AppState::Scanning { .. }) {
+                assert!(Instant::now() < deadline, "scan did not finish");
+                std::thread::sleep(Duration::from_millis(5));
+                self.app.poll_scan(&self.ctx);
+            }
+            assert!(self.app.last_error.is_none(), "{:?}", self.app.last_error);
+            for _ in 0..3 {
+                self.frame(vec![]);
+            }
+        }
+
+        fn frame(&mut self, events: Vec<Event>) {
+            self.frame_with(RawInput {
+                events,
+                ..Default::default()
+            });
+        }
+
+        fn frame_with(&mut self, input: RawInput) {
+            let mut frame = eframe::Frame::_new_kittest();
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0))),
+                ..input
+            };
+            let _ = self.ctx.run_ui(input, |ui| self.app.ui(ui, &mut frame));
+        }
+
+        fn key(&mut self, key: Key) {
+            self.frame(vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+
+        fn click(&mut self, pos: Pos2) {
+            for pressed in [true, false] {
+                self.frame(vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]);
+            }
+        }
+
+        fn loaded_state(&mut self) -> (&Tree, NodeId, &mut Option<NodeId>) {
+            match &mut self.app.state {
+                AppState::Loaded {
+                    tree,
+                    current,
+                    selected,
+                    ..
+                } => (tree, *current, selected),
+                _ => panic!("no tree loaded"),
+            }
+        }
+    }
+
+    /// A folder with a big subfolder and a number of small files.
+    fn sample_dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/x"), vec![0; 90_000]).unwrap();
+        for i in 0..20 {
+            std::fs::write(dir.path().join(format!("f{i}")), vec![0; 1000]).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn rescan_with_a_smaller_tree_drops_the_cached_layout() {
+        let big = sample_dir();
+        let mut h = Harness::loaded(big.path());
+        let small = tempfile::tempdir().unwrap();
+        std::fs::write(small.path().join("only"), b"abc").unwrap();
+        // Used to panic: cached cells held ids of the previous, larger tree.
+        h.scan(small.path());
+        assert_eq!(h.loaded_state().0.len(), 2);
+    }
+
+    #[test]
+    fn dead_scan_thread_is_reported_instead_of_scanning_forever() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut app = FoldarionApp {
+            state: AppState::Scanning {
+                handle: ScanHandle::from_receiver(rx),
+                files: 0,
+                current: PathBuf::new(),
+                started: Instant::now(),
+            },
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        app.poll_scan(&ctx);
+        assert!(matches!(app.state, AppState::Scanning { .. }));
+
+        drop(tx); // what a panicking scan thread does
+        app.poll_scan(&ctx);
+        assert!(matches!(app.state, AppState::Idle));
+        assert!(app.last_error.is_some());
+    }
+
+    #[test]
+    fn enter_in_search_does_not_drill_into_the_selection() {
+        let dir = sample_dir();
+        let mut h = Harness::loaded(dir.path());
+        let (tree, root, selected) = h.loaded_state();
+        let sub = tree.children(root).find(|&c| tree.node(c).is_dir).unwrap();
+        *selected = Some(sub);
+        // Tab through the toolbar until typing lands in the search field.
+        for _ in 0..30 {
+            h.key(Key::Tab);
+            h.frame(vec![Event::Text("q".into())]);
+            if !h.app.search.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(h.app.search, "q", "could not focus the search field");
+
+        h.key(Key::Enter);
+        assert_eq!(h.loaded_state().1, root);
+        // With the field no longer focused, Enter drills as usual.
+        h.key(Key::Enter);
+        assert_eq!(h.loaded_state().1, sub);
+    }
+
+    #[test]
+    fn new_scan_clears_the_search() {
+        let dir = sample_dir();
+        let mut h = Harness::loaded(dir.path());
+        h.app.search = "f1".into();
+        h.frame(vec![]);
+        assert!(!h.app.search_results.is_empty());
+
+        h.frame_with(RawInput {
+            dropped_files: vec![egui::DroppedFile {
+                path: Some(dir.path().to_path_buf()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert!(matches!(h.app.state, AppState::Scanning { .. }));
+        assert_eq!(h.app.search, "");
+    }
+
+    #[test]
+    fn blocks_below_the_draw_threshold_are_not_clickable() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("big"), vec![0; 1_000_000]).unwrap();
+        std::fs::write(dir.path().join("tiny"), vec![0; 5_000]).unwrap();
+        let mut h = Harness::loaded(dir.path());
+
+        // "tiny" is a strip a few pixels wide along the right edge of the map.
+        let mut select_tiny = |min_side: f32| {
+            h.app.opts.min_side = min_side;
+            (960..1000).any(|x| {
+                h.click(Pos2::new(x as f32, 400.0));
+                let (tree, _, selected) = h.loaded_state();
+                selected.is_some_and(|id| &*tree.node(id).name == "tiny")
+            })
+        };
+        assert!(select_tiny(2.0), "the visible block should be clickable");
+        assert!(!select_tiny(24.0), "the hidden block should not be");
+    }
 }

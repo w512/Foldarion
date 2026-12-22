@@ -12,6 +12,19 @@ pub fn format_bytes(size: u64, binary: bool) -> String {
     }
 }
 
+/// Formats a count with thousands separators: `1234567` → `1,234,567`.
+pub fn format_count(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// True if `haystack` contains `needle_lower` case-insensitively; `needle_lower`
 /// must already be lowercase. ASCII needles are matched byte-wise without
 /// allocating — safe against any UTF-8 haystack, since multi-byte sequences
@@ -64,6 +77,14 @@ pub fn truncate_end(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counts_are_grouped_by_thousands() {
+        assert_eq!(format_count(0), "0");
+        assert_eq!(format_count(999), "999");
+        assert_eq!(format_count(1000), "1,000");
+        assert_eq!(format_count(1234567), "1,234,567");
+    }
 
     #[test]
     fn short_string_is_unchanged() {

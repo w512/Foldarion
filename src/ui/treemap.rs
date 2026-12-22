@@ -8,8 +8,10 @@
 use crate::actions;
 use crate::layout::{LRect, squarify};
 use crate::model::{Node, NodeId, Tree};
+use crate::ui::category::Category;
 use crate::ui::icons;
 use crate::util::{format_bytes, truncate_end};
+use eframe::egui::text::{LayoutJob, TextWrapping};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
 };
@@ -27,8 +29,8 @@ const LABEL_MIN_H: f32 = 22.0;
 const NEST_MIN_W: f32 = 96.0;
 const NEST_MIN_H: f32 = 72.0;
 /// Strip reserved at the top of a nested block for its own label, plus padding.
-const NEST_HEADER: f64 = 16.0;
-const NEST_PAD: f64 = 2.0;
+const NEST_HEADER: f64 = 22.0;
+const NEST_PAD: f64 = 3.0;
 /// Duration of the zoom-in animation on a level change, in seconds.
 const ANIM_TIME: f64 = 0.18;
 
@@ -38,7 +40,7 @@ pub enum ColorScheme {
     /// Distinct hue per block, by size rank within the level (default).
     #[default]
     Rank,
-    /// Hue by file type (extension); directories share a neutral hue.
+    /// Color by file [`Category`]; folders are neutral.
     Type,
     /// Warm = large, cool = small, on a log scale of absolute size.
     Heat,
@@ -107,6 +109,16 @@ struct Cell {
     /// Rank of the `depth == 0` ancestor within the level, used for coloring so
     /// nested cells share their parent's hue.
     rank: usize,
+    /// Has nested cells drawn inside, so only the header strip shows.
+    container: bool,
+}
+
+impl Cell {
+    /// Whether the cell reaches the draw threshold. Drawing, hit-testing and
+    /// keyboard navigation all use this, so only visible blocks are interactive.
+    fn is_visible(&self, min_side: f32) -> bool {
+        self.rect.w as f32 >= min_side && self.rect.h as f32 >= min_side
+    }
 }
 
 /// Cached layout + interaction state so the (potentially large) squarify pass is
@@ -126,9 +138,8 @@ pub struct TreemapCache {
     legend: Option<(NodeId, LegendCats)>,
 }
 
-/// Legend categories with aggregate sizes: `None` = folders, `Some(ext)` =
-/// files with that extension.
-type LegendCats = Vec<(Option<String>, u64)>;
+/// File categories shown on the map with their aggregate sizes, largest first.
+type LegendCats = Vec<(Category, u64)>;
 
 impl TreemapCache {
     /// Drops the cached layout and legend after the tree changed in place
@@ -219,15 +230,18 @@ pub fn show(
         )
     };
 
+    let min_side = opts.min_side.max(BUILD_FLOOR as f32);
+
     // Hit-test in reverse so the deepest (topmost-drawn) cell under the cursor
-    // wins over the parent it sits inside.
+    // wins over the parent it sits inside. Cells below the draw threshold are
+    // invisible, so they must not react to the mouse either.
     let hover_pos = response.hover_pos();
     let hovered = hover_pos.and_then(|p| {
         cache
             .cells
             .iter()
             .rev()
-            .find(|c| to_screen(&c.rect).contains(p))
+            .find(|c| c.is_visible(min_side) && to_screen(&c.rect).contains(p))
             .map(|c| c.id)
     });
 
@@ -246,43 +260,39 @@ pub fn show(
         )
     };
 
-    let min_side = opts.min_side.max(BUILD_FLOOR as f32);
     for cell in &cache.cells {
-        let r = anim(to_screen(&cell.rect));
-        if r.width() < min_side || r.height() < min_side {
+        if !cell.is_visible(min_side) {
             continue;
         }
+        let r = anim(to_screen(&cell.rect));
         let node = tree.node(cell.id);
         let mut fill = cell_color(opts.scheme, node, cell.rank, opts.colorblind);
-        if cell.depth > 0 {
-            fill = fill.gamma_multiply(0.72); // nested cells sit darker inside the parent
+        if cell.container {
+            // A darker backdrop makes the nested cells stand out inside it.
+            fill = mix(fill, Color32::BLACK, 0.4);
         }
+        // Picked before the hover tint so the text does not flip under the mouse.
+        let text = text_color_for(fill);
         if hovered == Some(cell.id) {
-            fill = lighten(fill);
+            fill = mix(fill, Color32::WHITE, 0.16);
         }
 
         let inner = r.shrink(1.0);
-        painter.rect_filled(inner, CornerRadius::same(2), fill);
-        painter.rect_stroke(
-            inner,
-            CornerRadius::same(2),
-            Stroke::new(1.0, Color32::from_black_alpha(50)),
-            StrokeKind::Inside,
-        );
+        painter.rect_filled(inner, block_radius(inner), fill);
 
         // Highlight blocks matching the active search (the same capped result
         // set the side panel lists, so map and panel stay in sync).
         if matches.contains(&cell.id) {
             painter.rect_stroke(
                 inner,
-                CornerRadius::same(2),
+                block_radius(inner),
                 Stroke::new(2.0, Color32::from_rgb(255, 214, 64)),
                 StrokeKind::Inside,
             );
         }
 
         if r.width() >= LABEL_MIN_W && r.height() >= LABEL_MIN_H {
-            draw_label(&painter, inner, node, fill, opts, tree);
+            draw_label(&painter, inner, node, cell.container, text, opts, tree);
         }
     }
 
@@ -291,16 +301,23 @@ pub fn show(
         && let Some(cell) = cache.cells.iter().find(|c| c.id == sel)
     {
         let r = anim(to_screen(&cell.rect)).shrink(1.0);
+        // White with a dark inner edge stays visible on any fill and theme.
         painter.rect_stroke(
             r,
-            CornerRadius::same(2),
+            block_radius(r),
+            Stroke::new(3.5, Color32::from_black_alpha(170)),
+            StrokeKind::Inside,
+        );
+        painter.rect_stroke(
+            r,
+            block_radius(r),
             Stroke::new(2.0, Color32::WHITE),
             StrokeKind::Inside,
         );
     }
 
     handle_pointer(&response, tree, hovered, opts.binary, &mut action, cache);
-    handle_keyboard(ui, tree, current, selected, cache, &mut action);
+    handle_keyboard(ui, tree, current, selected, min_side, cache, &mut action);
     hover_tooltip(&response, tree, hovered, opts.binary);
 
     action
@@ -394,6 +411,7 @@ fn handle_keyboard(
     tree: &Tree,
     current: NodeId,
     selected: Option<NodeId>,
+    min_side: f32,
     cache: &TreemapCache,
     action: &mut TreemapAction,
 ) {
@@ -420,7 +438,7 @@ fn handle_keyboard(
         let tops: Vec<(NodeId, Pos2)> = cache
             .cells
             .iter()
-            .filter(|c| c.depth == 0)
+            .filter(|c| c.depth == 0 && c.is_visible(min_side))
             .map(|c| (c.id, local_center(&c.rect)))
             .collect();
         if !tops.is_empty() {
@@ -472,13 +490,34 @@ fn hover_tooltip(response: &egui::Response, tree: &Tree, hovered: Option<NodeId>
     });
 
     response.clone().on_hover_ui_at_pointer(|ui| {
-        ui.strong(path.display().to_string());
-        ui.label(format!("Size: {}", format_bytes(node.size, binary)));
-        ui.label(format!("Share of parent: {share_parent:.1}%"));
-        ui.label(format!("Share of root: {share_root:.1}%"));
-        if let Some((files, dirs)) = child_counts {
-            ui.label(format!("Contains: {files} files, {dirs} folders (direct)"));
-        }
+        ui.set_max_width(420.0);
+        ui.strong(display_name(node));
+        ui.weak(path.display().to_string());
+        ui.add_space(4.0);
+        egui::Grid::new("treemap_tooltip")
+            .num_columns(2)
+            .spacing([16.0, 4.0])
+            .show(ui, |ui| {
+                ui.weak("Size");
+                ui.strong(format_bytes(node.size, binary));
+                ui.end_row();
+                if !node.is_dir {
+                    ui.weak("Type");
+                    ui.label(Category::of(node).label());
+                    ui.end_row();
+                }
+                ui.weak("Share of parent");
+                ui.label(format!("{share_parent:.1}%"));
+                ui.end_row();
+                ui.weak("Share of total");
+                ui.label(format!("{share_root:.1}%"));
+                ui.end_row();
+                if let Some((files, dirs)) = child_counts {
+                    ui.weak("Contains");
+                    ui.label(format!("{files} files, {dirs} folders"));
+                    ui.end_row();
+                }
+            });
     });
 }
 
@@ -502,7 +541,9 @@ fn build_cells(tree: &Tree, current: NodeId, w: f64, h: f64) -> Vec<Cell> {
             rect: r,
             depth: 0,
             rank,
+            container: false,
         });
+        let parent = cells.len() - 1;
 
         let big_enough = r.w >= NEST_MIN_W as f64 && r.h >= NEST_MIN_H as f64;
         if tree.node(id).is_dir && big_enough {
@@ -520,7 +561,9 @@ fn build_cells(tree: &Tree, current: NodeId, w: f64, h: f64) -> Vec<Cell> {
                             rect: cr,
                             depth: 1,
                             rank,
+                            container: false,
                         });
+                        cells[parent].container = true;
                     }
                 }
             }
@@ -542,9 +585,26 @@ fn layout_children(tree: &Tree, node: NodeId, area: LRect) -> Vec<(NodeId, LRect
 }
 
 fn truncated_menu_title(tree: &Tree, id: NodeId, binary: bool) -> String {
-    let name = &*tree.node(id).name;
-    let name = if name.is_empty() { "/" } else { name };
-    format!("{name} — {}", format_bytes(tree.node(id).size, binary))
+    let node = tree.node(id);
+    format!(
+        "{} — {}",
+        truncate_end(display_name(node), 48),
+        format_bytes(node.size, binary)
+    )
+}
+
+/// A node's name for display; the filesystem root has an empty one.
+fn display_name(node: &Node) -> &str {
+    if node.name.is_empty() {
+        "/"
+    } else {
+        &node.name
+    }
+}
+
+/// Corner rounding, reduced on small blocks so they do not turn into dots.
+fn block_radius(r: Rect) -> CornerRadius {
+    CornerRadius::same((r.width().min(r.height()) / 6.0).clamp(0.0, 4.0) as u8)
 }
 
 fn local_center(r: &LRect) -> Pos2 {
@@ -579,46 +639,94 @@ fn ease_out_cubic(t: f32) -> f32 {
     1.0 - u * u * u
 }
 
-/// Draws a block's label: name (truncated to fit the width) plus size, and
-/// optionally its share of the parent. Text color is chosen for contrast against
-/// `fill`.
+/// Draws a block's label, never outside the block. A container has only its
+/// header strip free: name on the left, size on the right if both fit. Other
+/// blocks show the name with the size (and share of the parent) underneath,
+/// dropping whatever does not fit.
 fn draw_label(
     painter: &egui::Painter,
     inner: Rect,
     node: &Node,
-    fill: Color32,
+    container: bool,
+    color: Color32,
     opts: ViewOpts,
     tree: &Tree,
 ) {
-    // Rough char budget from the width (≈6px per glyph at font size 11).
-    let max_chars = ((inner.width() - 8.0) / 6.0).floor().max(1.0) as usize;
-    let name = truncate_end(&node.name, max_chars);
-
-    let mut second = format_bytes(node.size, opts.binary);
-    if opts.show_percent {
+    // One line, elided with "…" at `width`.
+    let line = |text: String, size: f32, width: f32| {
+        let mut job = LayoutJob::simple_singleline(text, FontId::proportional(size), color);
+        job.wrap = TextWrapping::truncate_at_width(width);
+        painter.layout_job(job)
+    };
+    let area = inner.shrink2(Vec2::new(6.0, 4.0));
+    let bytes = format_bytes(node.size, opts.binary);
+    let with_share = if opts.show_percent {
         let parent = tree.node(node.parent).size.max(1);
         let pct = node.size as f64 / parent as f64 * 100.0;
-        second = format!("{second}  ({pct:.0}%)");
-    }
-
-    painter.text(
-        inner.min + Vec2::new(4.0, 3.0),
-        Align2::LEFT_TOP,
-        format!("{name}\n{second}"),
-        FontId::proportional(11.0),
-        text_color_for(fill),
-    );
-}
-
-/// Black on light fills, white on dark ones (by perceived intensity).
-fn text_color_for(fill: Color32) -> Color32 {
-    if fill.intensity() > 0.6 {
-        Color32::from_gray(20)
+        format!("{bytes} · {pct:.0}%")
     } else {
-        Color32::WHITE
+        bytes.clone()
+    };
+
+    if container {
+        let name = line(display_name(node).to_owned(), 12.5, area.width());
+        let left = area.width() - name.size().x - 12.0;
+        painter.galley(area.min, name, color);
+        let info = [with_share, bytes]
+            .into_iter()
+            .map(|text| line(text, 11.5, f32::INFINITY))
+            .find(|galley| galley.size().x <= left);
+        if let Some(info) = info {
+            let pos = Pos2::new(area.max.x - info.size().x, area.min.y + 1.0);
+            painter.galley(pos, info, color);
+        }
+        return;
+    }
+
+    // Bigger blocks get bigger names, which makes the map easier to scan.
+    let name_size = if area.width() > 180.0 && area.height() > 90.0 {
+        15.0
+    } else {
+        12.5
+    };
+    let name = line(display_name(node).to_owned(), name_size, area.width());
+    let below = area.min + Vec2::new(0.0, name.size().y + 1.0);
+    painter.galley(area.min, name, color);
+    let info = [with_share, bytes]
+        .into_iter()
+        .map(|text| line(text, 11.5, f32::INFINITY))
+        .find(|galley| galley.size().x <= area.width());
+    if let Some(info) = info
+        && below.y + info.size().y <= area.max.y
+    {
+        painter.galley(below, info, color);
     }
 }
 
+/// White text where it is readable enough, near-black otherwise (WCAG contrast).
+fn text_color_for(fill: Color32) -> Color32 {
+    let linear = egui::Rgba::from(fill);
+    let luminance = 0.2126 * linear.r() + 0.7152 * linear.g() + 0.0722 * linear.b();
+    if 1.05 / (luminance + 0.05) >= 4.0 {
+        Color32::WHITE
+    } else {
+        Color32::from_gray(16)
+    }
+}
+
+/// Default categorical palette: distinct hues, all dark enough for white text.
+const CATEGORICAL: [(u8, u8, u8); 10] = [
+    (63, 111, 216), // blue
+    (15, 138, 126), // teal
+    (176, 104, 8),  // amber
+    (196, 72, 58),  // red
+    (122, 87, 199), // violet
+    (62, 133, 64),  // green
+    (184, 74, 131), // pink
+    (31, 127, 168), // cyan
+    (123, 122, 31), // olive
+    (92, 107, 133), // slate
+];
 /// Okabe–Ito colorblind-safe categorical palette (black omitted — poor for text).
 const OKABE_ITO: [(u8, u8, u8); 7] = [
     (230, 159, 0),   // orange
@@ -642,13 +750,7 @@ const VIRIDIS: [(u8, u8, u8); 5] = [
 fn cell_color(scheme: ColorScheme, node: &Node, rank: usize, colorblind: bool) -> Color32 {
     match scheme {
         ColorScheme::Rank => rank_color(rank, colorblind),
-        ColorScheme::Type => {
-            if node.is_dir {
-                folder_color()
-            } else {
-                ext_color(&ext_of(&node.name), colorblind)
-            }
-        }
+        ColorScheme::Type => Category::of(node).color(colorblind),
         ColorScheme::Heat => heat_color(heat_g(node.size), colorblind),
     }
 }
@@ -658,23 +760,8 @@ fn rank_color(rank: usize, colorblind: bool) -> Color32 {
     if colorblind {
         okabe_ito(rank)
     } else {
-        // Distinct hue per rank via the golden angle; stable across levels.
-        hsv_to_color((rank as f32 * 137.508) % 360.0, 0.45, 0.72)
-    }
-}
-
-/// Neutral blue-gray for folders (both palettes).
-fn folder_color() -> Color32 {
-    hsv_to_color(210.0, 0.12, 0.62)
-}
-
-/// Color for a file extension: same type → same color.
-fn ext_color(ext: &str, colorblind: bool) -> Color32 {
-    let h = fnv1a(ext);
-    if colorblind {
-        okabe_ito(h as usize)
-    } else {
-        hsv_to_color((h % 360) as f32, 0.5, 0.74)
+        let (r, g, b) = CATEGORICAL[rank % CATEGORICAL.len()];
+        Color32::from_rgb(r, g, b)
     }
 }
 
@@ -694,7 +781,7 @@ fn heat_color(g: f32, colorblind: bool) -> Color32 {
     if colorblind {
         viridis(g)
     } else {
-        hsv_to_color(lerp(210.0, 0.0, g), 0.55, 0.74)
+        hsv_to_color(lerp(218.0, 4.0, g), 0.62, 0.74)
     }
 }
 
@@ -706,29 +793,15 @@ fn viridis(g: f32) -> Color32 {
     let f = pos - i as f32;
     let (r0, g0, b0) = VIRIDIS[i];
     let (r1, g1, b1) = VIRIDIS[i + 1];
-    let mix = |a: u8, b: u8| lerp(a as f32, b as f32, f) as u8;
-    Color32::from_rgb(mix(r0, r1), mix(g0, g1), mix(b0, b1))
-}
-
-/// FNV-1a hash of a string (used to map extensions to stable colors).
-fn fnv1a(s: &str) -> u32 {
-    let mut h: u32 = 2166136261;
-    for b in s.bytes() {
-        h = (h ^ b as u32).wrapping_mul(16777619);
-    }
-    h
-}
-
-/// Lowercased extension of a file name (`""` if none).
-fn ext_of(name: &str) -> String {
-    name.rsplit_once('.')
-        .map(|(_, e)| e)
-        .unwrap_or("")
-        .to_ascii_lowercase()
+    mix(
+        Color32::from_rgb(r0, g0, b0),
+        Color32::from_rgb(r1, g1, b1),
+        f,
+    )
 }
 
 /// Renders a one-line legend for the active color scheme above the map. For
-/// "By file type" it lists the biggest categories in the current folder
+/// "By file type" it lists the categories present on the map
 /// (cached per level in `cache`); for "Heat" a size gradient; for "Rank" a
 /// short note.
 pub fn legend_ui(
@@ -741,41 +814,51 @@ pub fn legend_ui(
     if !opts.show_legend {
         return;
     }
-    let swatch = |ui: &mut egui::Ui, color: Color32| {
-        ui.colored_label(color, "■");
+    // Swatch and text are one widget, so wrapping never separates them.
+    let entry = |ui: &mut egui::Ui, color: Color32, text: &str| {
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let text_color = ui.visuals().weak_text_color();
+        let galley = ui
+            .painter()
+            .layout_no_wrap(text.to_owned(), font, text_color);
+        let size = Vec2::new(16.0 + galley.size().x, galley.size().y);
+        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        let swatch = Rect::from_center_size(
+            Pos2::new(rect.min.x + 5.0, rect.center().y),
+            Vec2::splat(10.0),
+        );
+        ui.painter()
+            .rect_filled(swatch, CornerRadius::same(3), color);
+        ui.painter()
+            .galley(rect.min + Vec2::new(16.0, 0.0), galley, text_color);
     };
     ui.horizontal_wrapped(|ui| {
-        ui.weak("Legend:");
+        ui.weak(opts.scheme.label());
+        ui.separator();
         match opts.scheme {
             ColorScheme::Rank => {
-                ui.weak("hue = size rank (largest → smallest)");
+                ui.weak("each item has its own color, largest first");
             }
             ColorScheme::Type => {
                 if cache.legend.as_ref().is_none_or(|(n, _)| *n != current) {
-                    cache.legend = Some((current, top_categories(tree, current, 6)));
+                    cache.legend = Some((current, categories_on_map(tree, current)));
                 }
                 let (_, cats) = cache.legend.as_ref().expect("filled above");
-                for (cat, _) in cats {
-                    match cat {
-                        None => {
-                            swatch(ui, folder_color());
-                            ui.weak("folders");
-                        }
-                        Some(ext) => {
-                            swatch(ui, ext_color(ext, opts.colorblind));
-                            ui.weak(if ext.is_empty() {
-                                "(no ext)".to_string()
-                            } else {
-                                format!(".{ext}")
-                            });
-                        }
-                    }
+                for (category, _) in cats {
+                    entry(ui, category.color(opts.colorblind), category.label());
                 }
             }
             ColorScheme::Heat => {
                 ui.weak("small");
-                for i in 0..12 {
-                    swatch(ui, heat_color(i as f32 / 11.0, opts.colorblind));
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(140.0, 10.0), Sense::hover());
+                let steps = 28;
+                let w = rect.width() / steps as f32;
+                for i in 0..steps {
+                    let x = rect.min.x + w * i as f32;
+                    let step = Rect::from_min_size(Pos2::new(x, rect.min.y), Vec2::new(w, 10.0));
+                    let g = i as f32 / (steps - 1) as f32;
+                    let color = heat_color(g, opts.colorblind);
+                    ui.painter().rect_filled(step, CornerRadius::ZERO, color);
                 }
                 ui.weak("large");
             }
@@ -783,32 +866,31 @@ pub fn legend_ui(
     });
 }
 
-/// Top `n` categories in `current`'s direct children by aggregate size:
-/// `None` = folders, `Some(ext)` = files with that extension.
-fn top_categories(tree: &Tree, current: NodeId, n: usize) -> LegendCats {
+/// Categories of the blocks the map can show, by aggregate size: `current`'s
+/// children and, for folders, their children (the nested level).
+fn categories_on_map(tree: &Tree, current: NodeId) -> LegendCats {
     use std::collections::HashMap;
-    let mut by_cat: HashMap<Option<String>, u64> = HashMap::new();
-    for c in tree.children(current) {
-        let node = tree.node(c);
-        if node.size == 0 {
-            continue;
+    let mut by_cat: HashMap<Category, u64> = HashMap::new();
+    let mut add = |node: &Node| {
+        if node.size > 0 {
+            *by_cat.entry(Category::of(node)).or_default() += node.size;
         }
-        let key = if node.is_dir {
-            None
-        } else {
-            Some(ext_of(&node.name))
-        };
-        *by_cat.entry(key).or_default() += node.size;
+    };
+    for child in tree.children(current) {
+        add(tree.node(child));
+        for nested in tree.children(child) {
+            add(tree.node(nested));
+        }
     }
-    let mut v: Vec<(Option<String>, u64)> = by_cat.into_iter().collect();
-    v.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
-    v.truncate(n);
+    let mut v: LegendCats = by_cat.into_iter().collect();
+    v.sort_by_key(|&(category, size)| (std::cmp::Reverse(size), category));
     v
 }
 
-fn lighten(c: Color32) -> Color32 {
-    let blend = |v: u8| ((v as u16 + 255) / 2) as u8;
-    Color32::from_rgb(blend(c.r()), blend(c.g()), blend(c.b()))
+/// Opaque blend from `a` (`t == 0`) to `b` (`t == 1`).
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let ch = |a: u8, b: u8| lerp(a as f32, b as f32, t).round() as u8;
+    Color32::from_rgb(ch(a.r(), b.r()), ch(a.g(), b.g()), ch(a.b(), b.b()))
 }
 
 fn hsv_to_color(h: f32, s: f32, v: f32) -> Color32 {
@@ -849,6 +931,16 @@ mod tests {
     }
 
     #[test]
+    fn default_palette_keeps_white_labels_readable() {
+        for rank in 0..CATEGORICAL.len() {
+            let fill = rank_color(rank, false);
+            assert_eq!(text_color_for(fill), Color32::WHITE, "color {rank}");
+        }
+        // Light fills from the colorblind palette get dark text instead.
+        assert_ne!(text_color_for(okabe_ito(3)), Color32::WHITE);
+    }
+
+    #[test]
     fn viridis_hits_its_endpoints() {
         assert_eq!(viridis(0.0), Color32::from_rgb(68, 1, 84));
         assert_eq!(viridis(1.0), Color32::from_rgb(253, 231, 37));
@@ -858,11 +950,5 @@ mod tests {
     fn okabe_ito_palette_cycles() {
         assert_eq!(okabe_ito(0), okabe_ito(OKABE_ITO.len()));
         assert_ne!(okabe_ito(0), okabe_ito(1));
-    }
-
-    #[test]
-    fn ext_of_lowercases_and_defaults_empty() {
-        assert_eq!(ext_of("Photo.JPG"), "jpg");
-        assert_eq!(ext_of("README"), "");
     }
 }

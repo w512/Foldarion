@@ -3,7 +3,7 @@
 use super::message::ScanUpdate;
 use crate::model::{Node, NodeId, Tree, aggregate_sizes, link};
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use jwalk::WalkDirGeneric;
+use jwalk::{Parallelism, WalkDirGeneric};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,6 +25,15 @@ pub struct ScanHandle {
 }
 
 impl ScanHandle {
+    /// A handle fed by the test instead of a real scan thread.
+    #[cfg(test)]
+    pub fn from_receiver(rx: Receiver<ScanUpdate>) -> Self {
+        Self {
+            rx,
+            cancel: Arc::default(),
+        }
+    }
+
     /// Request cancellation. The thread will notice the flag and finish with a
     /// `Cancelled` message.
     pub fn cancel(&self) {
@@ -116,8 +125,14 @@ fn run_scan(root: PathBuf, tx: &Sender<ScanUpdate>, cancel: &AtomicBool) {
     // slow) `stat` calls are spread across the pool instead of being made one by
     // one on this thread while consuming the iterator.
     let root_is_fs_root = root == Path::new("/");
-    let walk = SizedWalk::new(&root).skip_hidden(false).process_read_dir(
-        move |_depth, path, _read_state, children| {
+    //
+    // The walk gets its own thread pool (0 = default size). On the shared global
+    // pool, workers of a previous scan stuck in a syscall (dead network mount)
+    // would make jwalk give up after a timeout and fail this scan.
+    let walk = SizedWalk::new(&root)
+        .skip_hidden(false)
+        .parallelism(Parallelism::RayonNewPool(0))
+        .process_read_dir(move |_depth, path, _read_state, children| {
             // Subtrees that must never be counted (virtual filesystems, the
             // firmlinked macOS Data volume) are dropped before traversal.
             let prune = pruned_children(path, root_is_fs_root);
@@ -135,8 +150,7 @@ fn run_scan(root: PathBuf, tx: &Sender<ScanUpdate>, cancel: &AtomicBool) {
                     child.client_state = child.metadata().map(|m| m.len()).ok();
                 }
             }
-        },
-    );
+        });
 
     for entry in walk {
         if cancel.load(Ordering::Relaxed) {
@@ -163,7 +177,9 @@ fn run_scan(root: PathBuf, tx: &Sender<ScanUpdate>, cancel: &AtomicBool) {
 
         let depth = entry.depth;
         let file_type = entry.file_type();
-        let is_dir = file_type.is_dir();
+        // jwalk walks into a symlinked *root* but still reports it as a symlink;
+        // for us it is the scanned folder, so treat it as a directory.
+        let is_dir = file_type.is_dir() || (depth == 0 && entry.read_children_path.is_some());
         let is_symlink = file_type.is_symlink();
         // File size (logical `len()`) was computed on a worker in the callback
         // above. Folders and symlinks are 0 (folders are aggregated; symlinks
@@ -453,6 +469,39 @@ mod tests {
             .unwrap();
         assert!(!tree.node(good).name_lossy);
         assert!(tree.path_is_exact(good));
+    }
+
+    /// The scan root may itself be a symlink to a folder (e.g. `/tmp` on macOS):
+    /// it is walked, so its node must be a directory, not a huge "file".
+    #[test]
+    #[cfg(unix)]
+    fn symlinked_root_is_a_directory() {
+        let target = tempfile::tempdir().unwrap();
+        write_file(&target.path().join("a.bin"), 100);
+        let other = tempfile::tempdir().unwrap();
+        let link = other.path().join("link");
+        std::os::unix::fs::symlink(target.path(), &link).unwrap();
+
+        let (tree, _) = recv_done(&spawn_scan(link));
+        let root = tree.node(tree.root());
+        assert!(root.is_dir);
+        assert_eq!(root.size, 100);
+    }
+
+    /// A busy global rayon pool (e.g. workers of an abandoned scan stuck on a
+    /// dead mount) must not make a new scan fail.
+    #[test]
+    fn scan_does_not_depend_on_the_global_pool() {
+        use jwalk::rayon;
+        let dir = tempfile::tempdir().unwrap();
+        write_file(&dir.path().join("a.bin"), 100);
+        // Longer than jwalk's 1 s busy timeout.
+        for _ in 0..rayon::current_num_threads() {
+            rayon::spawn(|| thread::sleep(std::time::Duration::from_secs(2)));
+        }
+
+        let (tree, _) = recv_done(&spawn_scan(dir.path().to_path_buf()));
+        assert_eq!(tree.node(tree.root()).size, 100);
     }
 
     #[test]
