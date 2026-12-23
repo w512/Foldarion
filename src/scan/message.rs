@@ -10,7 +10,12 @@ pub enum ScanUpdate {
     /// Scan finished; the ready tree with aggregated sizes, plus how many
     /// entries were skipped because of access errors (`0` if the tree is
     /// complete). Surfaced so the user knows the result may under-count.
-    Done { tree: Tree, skipped: u64 },
+    Done {
+        tree: Tree,
+        skipped: u64,
+        /// Mount points of other volumes that were left out.
+        excluded: Vec<PathBuf>,
+    },
     /// Scan cancelled by the user.
     Cancelled,
     /// Scan failed (e.g. the root is inaccessible).

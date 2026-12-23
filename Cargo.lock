@@ -1168,6 +1168,7 @@ dependencies = [
  "egui",
  "humansize",
  "jwalk",
+ "libc",
  "rfd",
  "sysinfo",
  "tempfile",

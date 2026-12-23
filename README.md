@@ -51,7 +51,8 @@ Once it is running, click **Choose folder…**, open the **Disk…** menu to sca
 - Symbolic links are not followed and count as `0` bytes, which rules out cycles and double counting.
 - Items that cannot be accessed do not stop a scan. The number of skipped items is shown in the status bar, and the total may be too low.
 - Hard links may be counted several times in the current version.
-- A scan of `/` skips `/proc`, `/sys`, `/dev` and `/run` on Linux, and `/dev` and `/System/Volumes/Data` on macOS, so as not to count virtual or duplicate data. For now a scan of the root may include the content of other mounted volumes.
+- A scan of `/` skips `/proc`, `/sys`, `/dev` and `/run` on Linux, and `/dev` and `/System/Volumes/Data` on macOS, so as not to count virtual or duplicate data.
+- Other volumes mounted inside the scanned folder (external and network drives, disk images) are not counted by default; the status bar shows how many there are. To count them, clear **Skip other volumes inside** in the **Disk…** menu. The volumes of one APFS container count as one disk.
 
 ## Development
 

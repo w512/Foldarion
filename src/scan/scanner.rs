@@ -1,9 +1,12 @@
 //! Background scanner: `jwalk` traversal + arena construction + aggregation.
 
 use super::message::ScanUpdate;
+use super::mounts;
 use crate::model::{Node, NodeId, Tree, aggregate_sizes, link};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use jwalk::{Parallelism, WalkDirGeneric};
+use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -58,14 +61,22 @@ impl Drop for ScanHandle {
 
 /// Starts scanning `root` on a background thread. The thread is detached; it is
 /// controlled via the returned [`ScanHandle`] (channel + cancellation).
-pub fn spawn_scan(root: PathBuf) -> ScanHandle {
+/// With `one_volume`, other volumes mounted below `root` are left out.
+pub fn spawn_scan(root: PathBuf, one_volume: bool) -> ScanHandle {
     let (tx, rx) = unbounded::<ScanUpdate>();
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_for_thread = Arc::clone(&cancel);
 
     thread::Builder::new()
         .name("foldarion-scan".into())
-        .spawn(move || run_scan(root, &tx, &cancel_for_thread))
+        .spawn(move || {
+            let excluded = if one_volume {
+                mounts::other_volumes_below(&root)
+            } else {
+                Vec::new()
+            };
+            run_scan(root, excluded, &tx, &cancel_for_thread);
+        })
         .expect("failed to spawn scan thread");
 
     ScanHandle { rx, cancel }
@@ -105,7 +116,25 @@ fn pruned_children(dir: &Path, root_is_fs_root: bool) -> &'static [&'static str]
     &[]
 }
 
-fn run_scan(root: PathBuf, tx: &Sender<ScanUpdate>, cancel: &AtomicBool) {
+/// Whether `path` is, or lies inside, something [`pruned_children`] drops.
+fn is_pruned(path: &Path, root_is_fs_root: bool) -> bool {
+    path.ancestors().any(|p| {
+        let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else {
+            return false;
+        };
+        pruned_children(dir, root_is_fs_root)
+            .iter()
+            .any(|pruned| name == *pruned)
+    })
+}
+
+/// Walks `root` and sends the resulting tree. `excluded` folders are not read.
+fn run_scan(
+    root: PathBuf,
+    mut excluded: Vec<PathBuf>,
+    tx: &Sender<ScanUpdate>,
+    cancel: &AtomicBool,
+) {
     // Reserve a chunk up front so the arena does not reallocate from zero on the
     // first thousands of entries; it still grows as needed for larger trees.
     let mut nodes: Vec<Node> = Vec::with_capacity(1 << 16);
@@ -126,6 +155,17 @@ fn run_scan(root: PathBuf, tx: &Sender<ScanUpdate>, cancel: &AtomicBool) {
     // slow) `stat` calls are spread across the pool instead of being made one by
     // one on this thread while consuming the iterator.
     let root_is_fs_root = root == Path::new("/");
+    // Mounts inside pruned subtrees (`/proc/…`, `/dev`) are never reached, so
+    // reporting them as left-out volumes would only be noise.
+    excluded.retain(|path| !is_pruned(path, root_is_fs_root));
+    // Excluded names by parent folder: one lookup per folder read.
+    let mut excluded_in: HashMap<PathBuf, Vec<OsString>> = HashMap::new();
+    for path in &excluded {
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+            let names = excluded_in.entry(parent.to_path_buf()).or_default();
+            names.push(name.to_owned());
+        }
+    }
     //
     // The walk gets its own thread pool (0 = default size). On the shared global
     // pool, workers of a previous scan stuck in a syscall (dead network mount)
@@ -143,6 +183,9 @@ fn run_scan(root: PathBuf, tx: &Sender<ScanUpdate>, cancel: &AtomicBool) {
                         e.file_type().is_dir() && prune.iter().any(|n| e.file_name == *n)
                     })
                 });
+            }
+            if let Some(names) = excluded_in.get(path) {
+                children.retain(|c| !c.as_ref().is_ok_and(|e| names.contains(&e.file_name)));
             }
             for child in children.iter_mut().flatten() {
                 let ft = child.file_type();
@@ -272,7 +315,11 @@ fn run_scan(root: PathBuf, tx: &Sender<ScanUpdate>, cancel: &AtomicBool) {
         root_path: root,
     };
     aggregate_sizes(&mut tree);
-    let _ = tx.send(ScanUpdate::Done { tree, skipped });
+    let _ = tx.send(ScanUpdate::Done {
+        tree,
+        skipped,
+        excluded,
+    });
 }
 
 #[cfg(test)]
@@ -290,7 +337,7 @@ mod tests {
     fn recv_done(handle: &ScanHandle) -> (Tree, u64) {
         loop {
             match handle.rx.recv().unwrap() {
-                ScanUpdate::Done { tree, skipped } => return (tree, skipped),
+                ScanUpdate::Done { tree, skipped, .. } => return (tree, skipped),
                 ScanUpdate::Progress { .. } => {}
                 ScanUpdate::Cancelled => panic!("unexpected cancellation"),
                 ScanUpdate::Failed(e) => panic!("scan failed: {e}"),
@@ -311,7 +358,7 @@ mod tests {
         fs::create_dir(root.join("other")).unwrap();
         write_file(&root.join("other").join("e.bin"), 25);
 
-        let handle = spawn_scan(root.to_path_buf());
+        let handle = spawn_scan(root.to_path_buf(), true);
         let (tree, _) = recv_done(&handle);
 
         // End-to-end aggregation correctness (this also verifies that building
@@ -336,7 +383,7 @@ mod tests {
     #[test]
     fn empty_dir_aggregates_to_zero() {
         let dir = tempfile::tempdir().unwrap();
-        let handle = spawn_scan(dir.path().to_path_buf());
+        let handle = spawn_scan(dir.path().to_path_buf(), true);
         let (tree, _) = recv_done(&handle);
         assert_eq!(tree.node(tree.root()).size, 0);
     }
@@ -355,7 +402,7 @@ mod tests {
         std::os::unix::fs::symlink(root.join("real.bin"), root.join("file_link")).unwrap();
         std::os::unix::fs::symlink(root.join("sub"), root.join("dir_link")).unwrap();
 
-        let handle = spawn_scan(root.to_path_buf());
+        let handle = spawn_scan(root.to_path_buf(), true);
         let (tree, _) = recv_done(&handle);
 
         // Only the real file and the real dir contents are counted.
@@ -388,7 +435,7 @@ mod tests {
             return;
         }
 
-        let handle = spawn_scan(root.to_path_buf());
+        let handle = spawn_scan(root.to_path_buf(), true);
         let (tree, skipped) = recv_done(&handle);
         fs::set_permissions(&sealed, fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -408,7 +455,7 @@ mod tests {
             write_file(&root.join(name).join("f.bin"), 10);
         }
 
-        let handle = spawn_scan(root.to_path_buf());
+        let handle = spawn_scan(root.to_path_buf(), true);
         let (tree, _) = recv_done(&handle);
         assert_eq!(tree.node(tree.root()).size, 50);
     }
@@ -432,7 +479,7 @@ mod tests {
             return;
         }
 
-        let handle = spawn_scan(root.to_path_buf());
+        let handle = spawn_scan(root.to_path_buf(), true);
         let (tree, skipped) = recv_done(&handle);
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -454,7 +501,7 @@ mod tests {
         write_file(&root.join(OsStr::from_bytes(b"bad\xFFname.bin")), 10);
         write_file(&root.join("good.bin"), 5);
 
-        let handle = spawn_scan(root.to_path_buf());
+        let handle = spawn_scan(root.to_path_buf(), true);
         let (tree, _) = recv_done(&handle);
 
         let bad = tree
@@ -483,7 +530,7 @@ mod tests {
         let link = other.path().join("link");
         std::os::unix::fs::symlink(target.path(), &link).unwrap();
 
-        let (tree, _) = recv_done(&spawn_scan(link));
+        let (tree, _) = recv_done(&spawn_scan(link, true));
         let root = tree.node(tree.root());
         assert!(root.is_dir);
         assert_eq!(root.size, 100);
@@ -501,41 +548,75 @@ mod tests {
             rayon::spawn(|| thread::sleep(std::time::Duration::from_secs(2)));
         }
 
-        let (tree, _) = recv_done(&spawn_scan(dir.path().to_path_buf()));
+        let (tree, _) = recv_done(&spawn_scan(dir.path().to_path_buf(), true));
         assert_eq!(tree.node(tree.root()).size, 100);
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn mounts_inside_pruned_subtrees_are_recognized() {
+        assert!(is_pruned(Path::new("/dev"), true));
+        assert!(is_pruned(Path::new("/dev/shm"), true));
+        assert!(!is_pruned(Path::new("/dev"), false));
+        assert!(!is_pruned(Path::new("/mnt/dev"), true));
+        assert!(!is_pruned(Path::new("/"), true));
+    }
+
+    #[test]
+    fn excluded_folders_are_left_out_and_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_file(&root.join("a.bin"), 100);
+        for name in ["mnt/usb", "other/usb"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+            write_file(&root.join(name).join("b.bin"), 1000);
+        }
+
+        let (tx, rx) = unbounded();
+        let excluded = vec![root.join("mnt/usb")];
+        run_scan(
+            root.to_path_buf(),
+            excluded.clone(),
+            &tx,
+            &AtomicBool::default(),
+        );
+        let Ok(ScanUpdate::Done {
+            tree, excluded: e, ..
+        }) = rx.recv()
+        else {
+            panic!("scan did not finish");
+        };
+        // Only the exact path is excluded, not other folders of that name.
+        assert_eq!(tree.node(tree.root()).size, 1100);
+        assert_eq!(e, excluded);
     }
 
     #[test]
     fn cancel_mid_walk_ends_with_cancelled() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        // Enough files that at least one Progress is emitted before the walk
-        // completes, leaving plenty of remaining entries during which the
-        // cancellation flag is guaranteed to be observed.
-        let n = (PROGRESS_EVERY as usize) * 3;
-        for i in 0..n {
+        // Enough files for several Progress messages.
+        for i in 0..PROGRESS_EVERY * 3 {
             write_file(&root.join(format!("f{i}.bin")), 0);
         }
 
-        let handle = spawn_scan(root.to_path_buf());
-
-        // Wait until the walk is actually in flight (first Progress), then cancel.
-        match handle.rx.recv().unwrap() {
-            ScanUpdate::Progress { .. } => handle.cancel(),
-            ScanUpdate::Done { .. } => panic!("scan finished before it could be cancelled"),
-            ScanUpdate::Cancelled => panic!("cancelled before any progress"),
-            ScanUpdate::Failed(e) => panic!("scan failed: {e}"),
-        }
-
-        // A mid-walk cancellation must terminate the scan with `Cancelled`, never
-        // with `Done`.
-        loop {
-            match handle.rx.recv().unwrap() {
-                ScanUpdate::Progress { .. } => continue,
-                ScanUpdate::Cancelled => break,
-                ScanUpdate::Done { .. } => panic!("received Done after cancellation"),
-                ScanUpdate::Failed(e) => panic!("scan failed: {e}"),
+        // On a zero-capacity channel every send waits for the test to receive,
+        // so the scan cannot run ahead and finish before it is cancelled.
+        let (tx, rx) = crossbeam_channel::bounded(0);
+        let cancel = AtomicBool::new(false);
+        let mut last = None;
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let tx = tx; // dropped at the end, which closes the channel
+                run_scan(root.to_path_buf(), Vec::new(), &tx, &cancel);
+            });
+            assert!(matches!(rx.recv(), Ok(ScanUpdate::Progress { .. })));
+            cancel.store(true, Ordering::Relaxed);
+            // Must end with `Cancelled`, never with `Done`.
+            for message in &rx {
+                last = Some(message);
             }
-        }
+        });
+        assert!(matches!(last, Some(ScanUpdate::Cancelled)));
     }
 }

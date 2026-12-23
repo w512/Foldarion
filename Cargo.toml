@@ -22,5 +22,9 @@ rfd = "0.17.2"
 sysinfo = { version = "0.33.1", default-features = false, features = ["disk"] }
 trash = "5.2.6"
 
+# Reads the mount table; already in the tree through other crates.
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tempfile = "3.27.0"

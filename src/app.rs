@@ -23,6 +23,7 @@ const SHOW_TOP_KEY: &str = "show_top";
 const SHOW_PERCENT_KEY: &str = "show_percent";
 const SHOW_LEGEND_KEY: &str = "show_legend";
 const MIN_SIDE_KEY: &str = "min_side";
+const ONE_VOLUME_KEY: &str = "one_volume";
 /// Allowed values of the "Min block px" slider.
 const MIN_SIDE_RANGE: std::ops::RangeInclusive<f32> = 2.0..=24.0;
 /// How many of the largest files the side panel lists.
@@ -76,7 +77,6 @@ impl ThemePref {
     }
 }
 
-#[derive(Default)]
 pub struct FoldarionApp {
     state: AppState,
     last_error: Option<String>,
@@ -98,6 +98,27 @@ pub struct FoldarionApp {
     /// Mounted volumes, read in the background (the "Disk…" menu and the
     /// free/used indicator).
     volumes: VolumeMonitor,
+    /// Leave other volumes mounted below the scanned folder out of the scan.
+    one_volume: bool,
+}
+
+impl Default for FoldarionApp {
+    fn default() -> Self {
+        Self {
+            state: AppState::default(),
+            last_error: None,
+            treemap_cache: treemap::TreemapCache::default(),
+            last_dir: None,
+            opts: ViewOpts::default(),
+            theme: ThemePref::default(),
+            show_top: false,
+            search: String::new(),
+            search_for: String::new(),
+            search_results: Vec::new(),
+            volumes: VolumeMonitor::default(),
+            one_volume: true,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -119,6 +140,8 @@ enum AppState {
         current: NodeId,
         /// Entries skipped during the scan due to access errors (`0` if none).
         skipped: u64,
+        /// Other volumes left out of the scan (their mount points).
+        excluded: Vec<PathBuf>,
         /// Block selected by click/keyboard, shown in the details panel.
         selected: Option<NodeId>,
         /// The largest files in the tree (side panel), computed once at load.
@@ -190,6 +213,7 @@ impl FoldarionApp {
         flag(SHOW_PERCENT_KEY, &mut self.opts.show_percent);
         flag(SHOW_LEGEND_KEY, &mut self.opts.show_legend);
         flag(SHOW_TOP_KEY, &mut self.show_top);
+        flag(ONE_VOLUME_KEY, &mut self.one_volume);
     }
 
     fn start_scan(&mut self, root: PathBuf) {
@@ -209,7 +233,7 @@ impl FoldarionApp {
             AppState::Scanning { previous, .. } => previous,
             loaded @ AppState::Loaded { .. } => Some(Box::new(loaded)),
         };
-        let handle = spawn_scan(root.clone());
+        let handle = spawn_scan(root.clone(), self.one_volume);
         self.state = AppState::Scanning {
             handle,
             files: 0,
@@ -266,13 +290,18 @@ impl FoldarionApp {
                     *files = f;
                     *current = c;
                 }
-                ScanUpdate::Done { tree, skipped } => {
+                ScanUpdate::Done {
+                    tree,
+                    skipped,
+                    excluded,
+                } => {
                     let root = tree.root();
                     let top = largest_files(&tree, TOP_FILES);
                     next = Some(AppState::Loaded {
                         tree,
                         current: root,
                         skipped,
+                        excluded,
                         selected: None,
                         top,
                     });
@@ -366,6 +395,12 @@ impl FoldarionApp {
             // Whole-disk picker: lists mounted volumes with free/total space.
             ui.menu_button(format!("{} Disk…", icons::DISK), |ui| {
                 self.volumes.refresh(ui.ctx(), VOLUMES_MENU_TTL);
+                ui.checkbox(&mut self.one_volume, "Skip other volumes inside")
+                    .on_hover_text(
+                        "Do not count external and network drives mounted inside \
+                         the scanned folder or disk. Applies to the next scan.",
+                    );
+                ui.separator();
                 let Some(vols) = self.volumes.volumes() else {
                     ui.weak("Loading…");
                     return;
@@ -489,13 +524,32 @@ impl FoldarionApp {
             AppState::Scanning { .. } => {
                 ui.weak("Scanning — press Esc to cancel");
             }
-            AppState::Loaded { tree, skipped, .. } => {
+            AppState::Loaded {
+                tree,
+                skipped,
+                excluded,
+                ..
+            } => {
                 // The whole scan; the current folder is in the details panel.
                 ui.label(format!(
                     "Total: {} in {} entries",
                     format_bytes(tree.node(tree.root()).size, binary),
                     format_count(tree.len() as u64)
                 ));
+                if !excluded.is_empty() {
+                    let n = excluded.len();
+                    let plural = if n == 1 { "" } else { "s" };
+                    ui.weak(format!("{n} other volume{plural} not counted"))
+                        .on_hover_ui(|ui| {
+                            for path in excluded.iter().take(12) {
+                                ui.label(truncate_middle(&path.display().to_string(), 70));
+                            }
+                            if n > 12 {
+                                ui.weak(format!("and {} more", n - 12));
+                            }
+                            ui.weak("Change this in the Disk… menu.");
+                        });
+                }
                 if *skipped > 0 {
                     ui.colored_label(
                         ui.visuals().warn_fg_color,
@@ -814,6 +868,7 @@ impl eframe::App for FoldarionApp {
             (SHOW_PERCENT_KEY, self.opts.show_percent),
             (SHOW_LEGEND_KEY, self.opts.show_legend),
             (SHOW_TOP_KEY, self.show_top),
+            (ONE_VOLUME_KEY, self.one_volume),
         ] {
             storage.set_string(key, if on { "1" } else { "0" }.to_string());
         }
@@ -1080,7 +1135,8 @@ fn details_panel(ui: &mut egui::Ui, tree: &Tree, sel: NodeId, is_selection: bool
         );
         if node.is_dir {
             let items = tree.children(sel).count() as u64;
-            ui.weak(format!("{} items", format_count(items)));
+            let noun = if items == 1 { "item" } else { "items" };
+            ui.weak(format!("{} {noun}", format_count(items)));
         }
         ui.with_layout(left, |ui| {
             let icon = if node.is_dir {
@@ -1320,6 +1376,7 @@ mod tests {
         // Every value differs from its default.
         let mut app = FoldarionApp {
             show_top: true,
+            one_volume: false,
             ..Default::default()
         };
         app.opts.min_side = 11.5;
@@ -1333,6 +1390,7 @@ mod tests {
         let mut restored = FoldarionApp::default();
         restored.restore(&storage);
         assert!(restored.show_top && restored.opts.colorblind);
+        assert!(!restored.one_volume);
         assert!(!restored.opts.show_percent && !restored.opts.show_legend);
         assert!(!restored.opts.binary);
         assert_eq!(restored.opts.min_side, 11.5);

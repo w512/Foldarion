@@ -1,6 +1,7 @@
 //! Background filesystem scanning.
 
 mod message;
+mod mounts;
 mod scanner;
 
 pub use message::ScanUpdate;
