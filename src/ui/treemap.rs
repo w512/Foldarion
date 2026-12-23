@@ -442,11 +442,19 @@ fn handle_keyboard(
             .map(|c| (c.id, local_center(&c.rect)))
             .collect();
         if !tops.is_empty() {
-            let from = selected.and_then(|s| tops.iter().find(|(id, _)| *id == s).map(|(_, p)| *p));
-            action.select = SelectAction::Set(match from {
-                Some(from) => nearest_in_direction(&tops, from, dir).unwrap_or(tops[0].0),
-                None => tops[0].0,
-            });
+            // A nested selection moves from the top-level block it sits in.
+            let from = selected
+                .and_then(|s| cache.cells.iter().find(|c| c.id == s))
+                .and_then(|sel| {
+                    let mut cells = cache.cells.iter();
+                    cells.find(|c| c.depth == 0 && c.rank == sel.rank)
+                });
+            action.select = match from {
+                // At the edge there is nowhere to go: the selection stays put.
+                Some(from) => nearest_in_direction(&tops, local_center(&from.rect), dir)
+                    .map_or(SelectAction::Keep, SelectAction::Set),
+                None => SelectAction::Set(tops[0].0),
+            };
         }
     }
 

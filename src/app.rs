@@ -19,6 +19,12 @@ const THEME_KEY: &str = "theme";
 const SCHEME_KEY: &str = "color_scheme";
 const UNITS_KEY: &str = "units";
 const COLORBLIND_KEY: &str = "colorblind";
+const SHOW_TOP_KEY: &str = "show_top";
+const SHOW_PERCENT_KEY: &str = "show_percent";
+const SHOW_LEGEND_KEY: &str = "show_legend";
+const MIN_SIDE_KEY: &str = "min_side";
+/// Allowed values of the "Min block px" slider.
+const MIN_SIDE_RANGE: std::ops::RangeInclusive<f32> = 2.0..=24.0;
 /// How many of the largest files the side panel lists.
 const TOP_FILES: usize = 30;
 /// Cap on search results kept.
@@ -104,6 +110,9 @@ enum AppState {
         current: PathBuf,
         /// When the scan started, for elapsed time and throughput.
         started: Instant,
+        /// The loaded state this scan was started from, brought back if the
+        /// scan is cancelled or fails.
+        previous: Option<Box<AppState>>,
     },
     Loaded {
         tree: Tree,
@@ -132,6 +141,10 @@ struct FrameActions {
     trash: Option<NodeId>,
     /// Jump to this item (side-panel click): enter its folder and select it.
     reveal: Option<NodeId>,
+    /// Stop the running scan.
+    cancel_scan: bool,
+    /// Hide the error in the status bar.
+    dismiss_error: bool,
 }
 
 impl FoldarionApp {
@@ -141,29 +154,42 @@ impl FoldarionApp {
         // Register the bundled icon font and the light/dark themes.
         style::install(&cc.egui_ctx);
 
-        let storage = cc.storage;
-        let get = |key: &str| storage.and_then(|s| s.get_string(key));
+        let mut app = Self::default();
+        if let Some(storage) = cc.storage {
+            app.restore(storage);
+        }
+        app
+    }
 
-        let last_dir = get(LAST_DIR_KEY).map(PathBuf::from);
-        let theme = get(THEME_KEY)
-            .and_then(|s| ThemePref::from_key(&s))
-            .unwrap_or_default();
-        let mut opts = ViewOpts::default();
+    /// Reads what [`save`](eframe::App::save) wrote; missing or malformed
+    /// values keep their defaults.
+    fn restore(&mut self, storage: &dyn eframe::Storage) {
+        let get = |key: &str| storage.get_string(key);
+        let flag = |key: &str, value: &mut bool| {
+            if let Some(s) = storage.get_string(key) {
+                *value = s == "1";
+            }
+        };
+
+        self.last_dir = get(LAST_DIR_KEY).map(PathBuf::from);
+        if let Some(theme) = get(THEME_KEY).and_then(|s| ThemePref::from_key(&s)) {
+            self.theme = theme;
+        }
         if let Some(scheme) = get(SCHEME_KEY).and_then(|s| ColorScheme::from_key(&s)) {
-            opts.scheme = scheme;
+            self.opts.scheme = scheme;
         }
         if let Some(units) = get(UNITS_KEY) {
-            opts.binary = units != "decimal";
+            self.opts.binary = units != "decimal";
         }
-        if let Some(cb) = get(COLORBLIND_KEY) {
-            opts.colorblind = cb == "1";
+        if let Some(px) = get(MIN_SIDE_KEY).and_then(|s| s.parse::<f32>().ok())
+            && MIN_SIDE_RANGE.contains(&px)
+        {
+            self.opts.min_side = px;
         }
-        Self {
-            last_dir,
-            theme,
-            opts,
-            ..Default::default()
-        }
+        flag(COLORBLIND_KEY, &mut self.opts.colorblind);
+        flag(SHOW_PERCENT_KEY, &mut self.opts.show_percent);
+        flag(SHOW_LEGEND_KEY, &mut self.opts.show_legend);
+        flag(SHOW_TOP_KEY, &mut self.show_top);
     }
 
     fn start_scan(&mut self, root: PathBuf) {
@@ -177,13 +203,33 @@ impl FoldarionApp {
         // id 0: a cache carried over to the new tree would look valid while
         // holding ids from the old one.
         self.treemap_cache = treemap::TreemapCache::default();
+        let previous = match std::mem::take(&mut self.state) {
+            AppState::Idle => None,
+            // Replacing a scan that is still running: keep what it would restore.
+            AppState::Scanning { previous, .. } => previous,
+            loaded @ AppState::Loaded { .. } => Some(Box::new(loaded)),
+        };
         let handle = spawn_scan(root.clone());
         self.state = AppState::Scanning {
             handle,
             files: 0,
             current: root,
             started: Instant::now(),
+            previous,
         };
+    }
+
+    /// Leaves an unfinished scan (cancelled or failed) for the state it was
+    /// started from. Takes effect at once: dropping the handle tells the thread
+    /// to stop, without waiting for it, as it may be stuck on a dead mount.
+    fn abandon_scan(&mut self) {
+        let AppState::Scanning { previous, .. } = &mut self.state else {
+            return;
+        };
+        self.state = previous.take().map(|state| *state).unwrap_or_default();
+        if let AppState::Loaded { tree, .. } = &self.state {
+            self.last_dir = Some(tree.root_path.clone());
+        }
     }
 
     /// Polls the scanner channel: updates progress or switches state.
@@ -199,6 +245,7 @@ impl FoldarionApp {
         };
 
         let mut next: Option<AppState> = None;
+        let mut abandoned = false;
         loop {
             let msg = match handle.rx.try_recv() {
                 Ok(msg) => msg,
@@ -207,7 +254,7 @@ impl FoldarionApp {
                 // first, so a closed channel means the thread panicked.
                 Err(TryRecvError::Disconnected) => {
                     self.last_error = Some("The scan stopped unexpectedly".into());
-                    next = Some(AppState::Idle);
+                    abandoned = true;
                     break;
                 }
             };
@@ -232,17 +279,21 @@ impl FoldarionApp {
                     break;
                 }
                 ScanUpdate::Cancelled => {
-                    next = Some(AppState::Idle);
+                    abandoned = true;
                     break;
                 }
                 ScanUpdate::Failed(e) => {
                     self.last_error = Some(e);
-                    next = Some(AppState::Idle);
+                    abandoned = true;
                     break;
                 }
             }
         }
 
+        if abandoned {
+            self.abandon_scan();
+            return;
+        }
         match next {
             Some(state) => self.state = state,
             // Still scanning: schedule the next poll. `request_repaint_after`
@@ -362,7 +413,7 @@ impl FoldarionApp {
                 ui.checkbox(&mut opts.show_legend, "Color legend");
                 ui.checkbox(&mut opts.colorblind, "Colorblind-safe palette");
                 ui.separator();
-                ui.add(egui::Slider::new(&mut opts.min_side, 2.0..=24.0).text("Min block px"));
+                ui.add(egui::Slider::new(&mut opts.min_side, MIN_SIDE_RANGE).text("Min block px"));
             });
 
             // Search only makes sense once a tree is loaded.
@@ -399,7 +450,7 @@ impl FoldarionApp {
 
     /// Bottom status bar: the current folder's totals on the left, disk usage on
     /// the right; errors (failed scan, failed trash, …) show in every state.
-    fn status_ui(&self, ui: &mut egui::Ui, binary: bool) {
+    fn status_ui(&self, ui: &mut egui::Ui, act: &mut FrameActions, binary: bool) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             // An error needs the room more than the disk usage does.
             if self.last_error.is_none()
@@ -424,12 +475,12 @@ impl FoldarionApp {
                 ui.weak(icons::VOLUME);
             }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                self.status_left_ui(ui, binary);
+                self.status_left_ui(ui, act, binary);
             });
         });
     }
 
-    fn status_left_ui(&self, ui: &mut egui::Ui, binary: bool) {
+    fn status_left_ui(&self, ui: &mut egui::Ui, act: &mut FrameActions, binary: bool) {
         match &self.state {
             AppState::Idle if self.last_error.is_none() => {
                 ui.weak("Ready");
@@ -458,6 +509,13 @@ impl FoldarionApp {
             }
         }
         if let Some(err) = &self.last_error {
+            if ui
+                .small_button(icons::CLEAR)
+                .on_hover_text("Dismiss this error")
+                .clicked()
+            {
+                act.dismiss_error = true;
+            }
             let text = egui::RichText::new(err).color(ui.visuals().error_fg_color);
             ui.add(egui::Label::new(text).truncate()).on_hover_text(err);
         }
@@ -582,10 +640,10 @@ impl FoldarionApp {
                 act.trash = action.trash;
             }
             AppState::Scanning {
-                handle,
                 files,
                 current,
                 started,
+                ..
             } => {
                 ui.vertical_centered(|ui| {
                     ui.add_space(ui.available_height() * 0.32);
@@ -601,7 +659,7 @@ impl FoldarionApp {
                     ui.weak(truncate_middle(&current.display().to_string(), 70));
                     ui.add_space(14.0);
                     if ui.button(format!("{} Cancel", icons::CANCEL)).clicked() {
-                        handle.cancel();
+                        act.cancel_scan = true;
                     }
                 });
             }
@@ -651,6 +709,12 @@ impl FoldarionApp {
     /// drilling; drilling wins over a same-frame selection (a double-click
     /// also fires a single click) and resets the selection.
     fn apply_actions(&mut self, act: FrameActions) {
+        if act.dismiss_error {
+            self.last_error = None;
+        }
+        if act.cancel_scan {
+            self.abandon_scan();
+        }
         if let Some(dir) = act.scan {
             self.start_scan(dir);
         } else if let Some(id) = act.drill {
@@ -744,10 +808,15 @@ impl eframe::App for FoldarionApp {
             }
             .to_string(),
         );
-        storage.set_string(
-            COLORBLIND_KEY,
-            if self.opts.colorblind { "1" } else { "0" }.to_string(),
-        );
+        storage.set_string(MIN_SIDE_KEY, self.opts.min_side.to_string());
+        for (key, on) in [
+            (COLORBLIND_KEY, self.opts.colorblind),
+            (SHOW_PERCENT_KEY, self.opts.show_percent),
+            (SHOW_LEGEND_KEY, self.opts.show_legend),
+            (SHOW_TOP_KEY, self.show_top),
+        ] {
+            storage.set_string(key, if on { "1" } else { "0" }.to_string());
+        }
     }
 
     /// Called before each `ui` (including when the window is hidden but a repaint
@@ -822,7 +891,7 @@ impl eframe::App for FoldarionApp {
         // Status bar first among the bottom panels so it pins to the bottom edge.
         egui::Panel::bottom("status")
             .frame(bar)
-            .show_inside(ui, |ui| self.status_ui(ui, opts.binary));
+            .show_inside(ui, |ui| self.status_ui(ui, &mut act, opts.binary));
         self.details_ui(ui, opts.binary);
         self.side_panel_ui(ui, &mut act, opts.binary, show_top, &search);
         self.central_ui(ui, &mut act, opts, &search);
@@ -831,7 +900,7 @@ impl eframe::App for FoldarionApp {
         // Esc: cancel a running scan, or clear the selection when loaded.
         if esc {
             match &mut self.state {
-                AppState::Scanning { handle, .. } => handle.cancel(),
+                AppState::Scanning { .. } => act.cancel_scan = true,
                 AppState::Loaded { selected, .. } => *selected = None,
                 AppState::Idle => {}
             }
@@ -1181,6 +1250,7 @@ mod tests {
                 files: 0,
                 current: PathBuf::new(),
                 started: Instant::now(),
+                previous: None,
             },
             ..Default::default()
         };
@@ -1192,6 +1262,108 @@ mod tests {
         app.poll_scan(&ctx);
         assert!(matches!(app.state, AppState::Idle));
         assert!(app.last_error.is_some());
+    }
+
+    #[test]
+    fn cancelling_or_failing_a_scan_brings_the_previous_map_back() {
+        let dir = sample_dir();
+        let mut h = Harness::loaded(dir.path());
+        let (tree, root, _) = h.loaded_state();
+        let entries = tree.len();
+        let sub = tree.children(root).find(|&c| tree.node(c).is_dir).unwrap();
+        h.app.apply_actions(FrameActions {
+            drill: Some(sub),
+            ..Default::default()
+        });
+
+        // Cancelled with Esc, also after one scan replaced another.
+        h.app.start_scan(dir.path().join("sub"));
+        h.app.start_scan(dir.path().join("sub"));
+        h.key(Key::Escape);
+        let (tree, current, _) = h.loaded_state();
+        assert_eq!((tree.len(), current), (entries, sub));
+        assert_eq!(h.app.last_dir.as_deref(), Some(dir.path()));
+
+        // Failed: the map is back and the error is shown.
+        h.app.start_scan(dir.path().join("missing"));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while matches!(h.app.state, AppState::Scanning { .. }) {
+            assert!(Instant::now() < deadline, "scan did not finish");
+            std::thread::sleep(Duration::from_millis(5));
+            h.app.poll_scan(&h.ctx);
+        }
+        assert_eq!(h.loaded_state().0.len(), entries);
+        assert!(h.app.last_error.is_some());
+
+        h.app.apply_actions(FrameActions {
+            dismiss_error: true,
+            ..Default::default()
+        });
+        assert!(h.app.last_error.is_none());
+        h.frame(vec![]);
+    }
+
+    #[test]
+    fn view_settings_survive_a_restart() {
+        #[derive(Default)]
+        struct Memory(std::collections::HashMap<String, String>);
+        impl eframe::Storage for Memory {
+            fn get_string(&self, key: &str) -> Option<String> {
+                self.0.get(key).cloned()
+            }
+            fn set_string(&mut self, key: &str, value: String) {
+                self.0.insert(key.to_owned(), value);
+            }
+            fn flush(&mut self) {}
+        }
+
+        // Every value differs from its default.
+        let mut app = FoldarionApp {
+            show_top: true,
+            ..Default::default()
+        };
+        app.opts.min_side = 11.5;
+        app.opts.show_percent = false;
+        app.opts.show_legend = false;
+        app.opts.colorblind = true;
+        app.opts.binary = false;
+        let mut storage = Memory::default();
+        app.save(&mut storage);
+
+        let mut restored = FoldarionApp::default();
+        restored.restore(&storage);
+        assert!(restored.show_top && restored.opts.colorblind);
+        assert!(!restored.opts.show_percent && !restored.opts.show_legend);
+        assert!(!restored.opts.binary);
+        assert_eq!(restored.opts.min_side, 11.5);
+
+        // Nonsense and empty storage leave the defaults alone.
+        let mut fresh = FoldarionApp::default();
+        fresh.restore(&Memory::default());
+        assert!(fresh.opts.show_percent && fresh.opts.show_legend);
+        storage.0.insert(MIN_SIDE_KEY.into(), "NaN".into());
+        fresh.restore(&storage);
+        assert_eq!(fresh.opts.min_side, ViewOpts::default().min_side);
+    }
+
+    #[test]
+    fn arrow_at_the_edge_keeps_the_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("big"), vec![0; 3000]).unwrap();
+        std::fs::write(dir.path().join("small"), vec![0; 1000]).unwrap();
+        let mut h = Harness::loaded(dir.path());
+        // The map is wider than tall, so "big" is on the left.
+        for (key, expected) in [
+            (Key::ArrowRight, "big"), // nothing selected yet: start at the biggest
+            (Key::ArrowRight, "small"),
+            (Key::ArrowRight, "small"),
+            (Key::ArrowLeft, "big"),
+            (Key::ArrowLeft, "big"),
+        ] {
+            h.key(key);
+            let (tree, _, selected) = h.loaded_state();
+            assert_eq!(&*tree.node(selected.unwrap()).name, expected);
+        }
     }
 
     #[test]

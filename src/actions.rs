@@ -11,7 +11,7 @@ use std::process::Command;
 pub fn reveal_in_file_manager(path: &Path) {
     #[cfg(target_os = "macos")]
     {
-        let _ = Command::new("open").arg("-R").arg(path).spawn();
+        launch(Command::new("open").arg("-R").arg(path));
     }
     #[cfg(target_os = "windows")]
     {
@@ -20,15 +20,22 @@ pub fn reveal_in_file_manager(path: &Path) {
         // keeps our quotes as-is (plain `arg` would re-escape them); `"`
         // itself cannot occur in Windows file names.
         use std::os::windows::process::CommandExt;
-        let _ = Command::new("explorer.exe")
-            .raw_arg(format!("/select,\"{}\"", path.display()))
-            .spawn();
+        launch(Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", path.display())));
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         // xdg-open has no "select" concept, so open the containing directory.
         let target = path.parent().unwrap_or(path);
-        let _ = Command::new("xdg-open").arg(target).spawn();
+        launch(Command::new("xdg-open").arg(target));
+    }
+}
+
+/// Starts a helper program without waiting for it here. A background thread
+/// collects its exit status; otherwise it would linger as a zombie process on
+/// Unix until the app quits.
+fn launch(command: &mut Command) {
+    if let Ok(mut child) = command.spawn() {
+        std::thread::spawn(move || child.wait());
     }
 }
 

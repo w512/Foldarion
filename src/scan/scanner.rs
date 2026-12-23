@@ -35,7 +35,8 @@ impl ScanHandle {
     }
 
     /// Request cancellation. The thread will notice the flag and finish with a
-    /// `Cancelled` message.
+    /// `Cancelled` message. The app simply drops the handle instead, which
+    /// cancels too and does not wait for the thread to react.
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
     }
@@ -51,7 +52,7 @@ impl Drop for ScanHandle {
     /// once the receiver is gone, so letting it finish late (or die with the
     /// process) is safe.
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel();
     }
 }
 
