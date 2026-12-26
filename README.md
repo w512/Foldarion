@@ -10,8 +10,11 @@
 - Parallel scanning in the background: the interface stays responsive and shows the number of files, the speed and the current path; a scan can be cancelled.
 - A squarified treemap with labels, hover highlighting, a tooltip (full path, size, share) and a threshold for small blocks.
 - Moving around the tree: breadcrumbs, going up, double-clicking a folder, and keyboard control.
+- A folder tree to the left of the map: items are sorted by size, and the list and the map follow each other. It can be hidden in the **View** menu.
 - Search by name, a panel with the 30 largest files, three color schemes, light, dark and system themes, binary and decimal units, and a colorblind-safe palette.
+- Highlighting of one file type: a click on it in the legend of the **By file type** scheme dims everything else and lists the largest files of that type.
 - A context menu for each item: reveal it in the file manager, copy its path, or move it to the trash after a confirmation.
+- Deleting several items at once: mark them, check their total size, and move them to the trash in one go.
 - The last folder and the view settings are kept between runs.
 
 ## Quick start
@@ -34,16 +37,30 @@ On Linux, building the GUI may need the system development packages that provide
 
 Once it is running, click **Choose folder…**, open the **Disk…** menu to scan a mounted volume, or drop a folder into the window.
 
+### The macOS app
+
+```sh
+scripts/bundle-macos.sh              # for this Mac's processor
+scripts/bundle-macos.sh --universal  # for Apple Silicon and Intel
+```
+
+The finished app is `target/dist/Foldarion.app`; you can move it to Applications and open it with a double click. It is signed locally (ad hoc), so a copy downloaded on another Mac has to be allowed once in System Settings.
+
 ## Controls
 
 | Action | How |
 | --- | --- |
 | Select a block | click |
 | Open a folder | double-click its block, or `Enter` for the selected folder |
+| Open a folder or show a file from the tree | click its row; the arrow or a double click unfolds it |
 | Go up one level | the button in the breadcrumbs or `Backspace` |
 | Move the selection | arrow keys |
 | Open the context menu | right-click |
-| Cancel a scan / clear the selection | `Esc` |
+| Mark for deletion or unmark | `Cmd`/`Ctrl` + click on a block or on a row of the tree or list, `Space` for the selected block |
+| Highlight a file type | click it in the legend of the **By file type** scheme |
+| Go to the search | `Cmd`/`Ctrl` + `F` |
+| Cancel a scan / clear the selection, then the file type highlight | `Esc` |
+| Show the help on controls | `?` or `F1` |
 
 ## How sizes are counted
 
@@ -69,7 +86,8 @@ The main parts of the project:
 - `src/scan/` — the background walk with `jwalk`, the progress channel and cancellation;
 - `src/layout/` — our own implementation of the squarified layout;
 - `src/ui/` — drawing of the treemap, the breadcrumbs and the embedded set of Tabler icons;
-- `src/app.rs` — the app state and the UI.
+- `src/app.rs` — the app state and the UI;
+- `assets/icon/`, `scripts/` — the app icon and the macOS build.
 
 The release profile enables LTO and a single codegen unit and strips symbols, for a smaller and faster binary.
 

@@ -1,9 +1,11 @@
 //! Main application: state machine and scanner-channel polling.
 
 use crate::actions::TrashOutcome;
-use crate::model::{NodeId, Tree};
+use crate::model::{Marks, Node, NodeId, Tree, is_inside};
 use crate::scan::{ScanHandle, ScanUpdate, spawn_scan};
-use crate::ui::treemap::{ColorScheme, SelectAction, ViewOpts};
+use crate::ui::category::{self, Category, CategoryFilter};
+use crate::ui::outline::{self, Outline, OutlineView};
+use crate::ui::treemap::{ColorScheme, MapView, SelectAction, ViewOpts};
 use crate::ui::{breadcrumbs, icons, style, treemap};
 use crate::util::{contains_ignore_case, format_bytes, format_count, truncate_middle};
 use crate::volumes::{self, VolumeMonitor};
@@ -20,12 +22,15 @@ const SCHEME_KEY: &str = "color_scheme";
 const UNITS_KEY: &str = "units";
 const COLORBLIND_KEY: &str = "colorblind";
 const SHOW_TOP_KEY: &str = "show_top";
+const SHOW_TREE_KEY: &str = "show_tree";
 const SHOW_PERCENT_KEY: &str = "show_percent";
 const SHOW_LEGEND_KEY: &str = "show_legend";
 const MIN_SIDE_KEY: &str = "min_side";
 const ONE_VOLUME_KEY: &str = "one_volume";
 /// Allowed values of the "Min block px" slider.
 const MIN_SIDE_RANGE: std::ops::RangeInclusive<f32> = 2.0..=24.0;
+/// Smallest width of the folder tree.
+const MIN_TREE_WIDTH: f32 = 170.0;
 /// How many of the largest files the side panel lists.
 const TOP_FILES: usize = 30;
 /// Cap on search results kept.
@@ -90,6 +95,8 @@ pub struct FoldarionApp {
     theme: ThemePref,
     /// Whether the "largest files" side panel is shown.
     show_top: bool,
+    /// Whether the folder tree is shown.
+    show_tree: bool,
     /// Current search query (matches highlighted on the map + listed in the panel).
     search: String,
     /// Cached search results and the query they were computed for.
@@ -100,6 +107,10 @@ pub struct FoldarionApp {
     volumes: VolumeMonitor,
     /// Leave other volumes mounted below the scanned folder out of the scan.
     one_volume: bool,
+    /// The keyboard/mouse help is open.
+    show_help: bool,
+    /// Put the cursor into the search field this frame (Cmd/Ctrl+F).
+    focus_search: bool,
 }
 
 impl Default for FoldarionApp {
@@ -112,15 +123,20 @@ impl Default for FoldarionApp {
             opts: ViewOpts::default(),
             theme: ThemePref::default(),
             show_top: false,
+            show_tree: true,
             search: String::new(),
             search_for: String::new(),
             search_results: Vec::new(),
             volumes: VolumeMonitor::default(),
             one_volume: true,
+            show_help: false,
+            focus_search: false,
         }
     }
 }
 
+// Only one value exists at a time, so the size of the largest variant is harmless.
+#[allow(clippy::large_enum_variant)]
 #[derive(Default)]
 enum AppState {
     #[default]
@@ -146,7 +162,31 @@ enum AppState {
         selected: Option<NodeId>,
         /// The largest files in the tree (side panel), computed once at load.
         top: Vec<NodeId>,
+        /// File categories of the whole tree with their sizes (legend).
+        categories: Vec<(Category, u64)>,
+        /// Highlighted category, if any.
+        filter: Option<ActiveFilter>,
+        /// Items marked for a joint move to the trash.
+        marks: Marks,
+        /// The folder tree: what is unfolded in it.
+        outline: Outline,
     },
+}
+
+/// A category picked in the legend, with everything derived from it.
+struct ActiveFilter {
+    map: CategoryFilter,
+    /// Its largest files, for the side panel.
+    top: Vec<NodeId>,
+}
+
+impl ActiveFilter {
+    fn new(tree: &Tree, category: Category) -> Self {
+        Self {
+            map: CategoryFilter::new(tree, category),
+            top: largest_files(tree, TOP_FILES, |n| Category::of(n) == category),
+        }
+    }
 }
 
 /// Actions requested by widgets during a frame, applied in
@@ -162,6 +202,14 @@ struct FrameActions {
     select: SelectAction,
     /// Confirm-and-trash this node.
     trash: Option<NodeId>,
+    /// Mark or unmark this node for a joint move to the trash.
+    mark: Option<NodeId>,
+    /// Remove all marks.
+    clear_marks: bool,
+    /// Confirm-and-trash everything marked.
+    trash_marked: bool,
+    /// Highlight this category, or stop if it already is.
+    toggle_category: Option<Category>,
     /// Jump to this item (side-panel click): enter its folder and select it.
     reveal: Option<NodeId>,
     /// Stop the running scan.
@@ -213,6 +261,7 @@ impl FoldarionApp {
         flag(SHOW_PERCENT_KEY, &mut self.opts.show_percent);
         flag(SHOW_LEGEND_KEY, &mut self.opts.show_legend);
         flag(SHOW_TOP_KEY, &mut self.show_top);
+        flag(SHOW_TREE_KEY, &mut self.show_tree);
         flag(ONE_VOLUME_KEY, &mut self.one_volume);
     }
 
@@ -296,7 +345,9 @@ impl FoldarionApp {
                     excluded,
                 } => {
                     let root = tree.root();
-                    let top = largest_files(&tree, TOP_FILES);
+                    let top = largest_files(&tree, TOP_FILES, |_| true);
+                    let categories = category::totals(&tree);
+                    let outline = Outline::new(&tree);
                     next = Some(AppState::Loaded {
                         tree,
                         current: root,
@@ -304,6 +355,10 @@ impl FoldarionApp {
                         excluded,
                         selected: None,
                         top,
+                        categories,
+                        filter: None,
+                        marks: Marks::default(),
+                        outline,
                     });
                     break;
                 }
@@ -444,6 +499,7 @@ impl FoldarionApp {
                 ui.radio_value(&mut opts.binary, false, "Decimal (GB)");
                 ui.separator();
                 ui.checkbox(&mut opts.show_percent, "Show % in labels");
+                ui.checkbox(&mut self.show_tree, "Folder tree");
                 ui.checkbox(show_top, "Largest-files panel");
                 ui.checkbox(&mut opts.show_legend, "Color legend");
                 ui.checkbox(&mut opts.colorblind, "Colorblind-safe palette");
@@ -451,36 +507,51 @@ impl FoldarionApp {
                 ui.add(egui::Slider::new(&mut opts.min_side, MIN_SIDE_RANGE).text("Min block px"));
             });
 
-            // Search only makes sense once a tree is loaded.
-            if matches!(self.state, AppState::Loaded { .. }) {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !search.is_empty()
-                        && ui
-                            .button(icons::CLEAR)
-                            .on_hover_text("Clear search")
-                            .clicked()
-                    {
-                        search.clear();
-                    }
-                    // Explicit id: the clear button comes and goes before the
-                    // field, and a positional id would lose focus with it.
-                    let field = ui.add(
-                        egui::TextEdit::singleline(search)
-                            .id_salt("search")
-                            .hint_text("Search by name")
-                            .margin(egui::Margin::symmetric(8, 5))
-                            .desired_width((ui.available_width() - 32.0).clamp(60.0, 200.0)),
-                    );
-                    // Enter ends the edit and drops focus within this same frame,
-                    // so the treemap's focus guard would not stop it from also
-                    // drilling into the selection: swallow the key here.
-                    if field.lost_focus() {
-                        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-                    }
-                    ui.weak(icons::SEARCH);
-                });
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .button("?")
+                    .on_hover_text("Keyboard and mouse help")
+                    .clicked()
+                {
+                    self.show_help = true;
+                }
+                // Search only makes sense once a tree is loaded.
+                if matches!(self.state, AppState::Loaded { .. }) {
+                    self.search_ui(ui, search);
+                }
+            });
         });
+    }
+
+    /// The search field, laid out from right to left.
+    fn search_ui(&mut self, ui: &mut egui::Ui, search: &mut String) {
+        if !search.is_empty()
+            && ui
+                .button(icons::CLEAR)
+                .on_hover_text("Clear search")
+                .clicked()
+        {
+            search.clear();
+        }
+        // Explicit id: the clear button comes and goes before the field, and a
+        // positional id would lose focus with it.
+        let field = ui.add(
+            egui::TextEdit::singleline(search)
+                .id_salt("search")
+                .hint_text("Search by name")
+                .margin(egui::Margin::symmetric(8, 5))
+                .desired_width((ui.available_width() - 32.0).clamp(60.0, 200.0)),
+        );
+        if std::mem::take(&mut self.focus_search) {
+            field.request_focus();
+        }
+        // Enter ends the edit and drops focus within this same frame, so the
+        // treemap's focus guard would not stop it from also drilling into the
+        // selection: swallow the key here.
+        if field.lost_focus() {
+            ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        }
+        ui.weak(icons::SEARCH);
     }
 
     /// Bottom status bar: the current folder's totals on the left, disk usage on
@@ -597,6 +668,51 @@ impl FoldarionApp {
         }
     }
 
+    /// Left side panel: the folder tree.
+    fn outline_ui(&mut self, ui: &mut egui::Ui, act: &mut FrameActions, opts: ViewOpts) {
+        let AppState::Loaded {
+            tree,
+            current,
+            selected,
+            filter,
+            marks,
+            outline,
+            ..
+        } = &mut self.state
+        else {
+            return;
+        };
+        if !self.show_tree {
+            return;
+        }
+        let frame = style::bar_frame(ui);
+        // Leave most of a small window to the map.
+        let max = (ui.available_width() * 0.4).max(MIN_TREE_WIDTH);
+        egui::Panel::left("tree")
+            .frame(frame)
+            .default_size(270.0)
+            .resizable(true)
+            .size_range(MIN_TREE_WIDTH..=max)
+            .show_inside(ui, |ui| {
+                ui.label(egui::RichText::new("Folders").size(15.0).strong());
+                ui.add_space(2.0);
+                let view = OutlineView {
+                    current: *current,
+                    selected: *selected,
+                    opts,
+                    marks,
+                    filter: filter.as_ref().map(|f| &f.map),
+                };
+                let action = outline::show(ui, tree, &view, outline);
+                match action.open {
+                    Some(id) if tree.node(id).is_dir => act.drill = Some(id),
+                    file => act.reveal = file,
+                }
+                act.mark = action.mark;
+                act.trash = action.trash;
+            });
+    }
+
     /// Right side panel: largest files, or search results when searching.
     fn side_panel_ui(
         &self,
@@ -607,18 +723,20 @@ impl FoldarionApp {
         search: &str,
     ) {
         let searching = !search.trim().is_empty();
-        if !show_top && !searching {
-            return;
-        }
         let AppState::Loaded {
             tree,
             top,
             selected,
+            filter,
+            marks,
             ..
         } = &self.state
         else {
             return;
         };
+        if !show_top && !searching && filter.is_none() {
+            return;
+        }
         let frame = style::bar_frame(ui);
         egui::Panel::right("side")
             .frame(frame)
@@ -631,10 +749,27 @@ impl FoldarionApp {
                     let n = self.search_results.len();
                     let more = if n >= SEARCH_CAP { "+" } else { "" };
                     (format!("Found: {n}{more}"), &self.search_results)
+                } else if let Some(filter) = filter {
+                    let size = filter.map.bytes_in(tree.root());
+                    let label = filter.map.category.label();
+                    let title = format!("{label}: {}", format_bytes(size, binary));
+                    (title, &filter.top)
                 } else {
                     ("Largest files".to_string(), top.as_slice())
                 };
-                ui.label(egui::RichText::new(title).size(15.0).strong());
+                let title = egui::RichText::new(title).size(15.0).strong();
+                ui.horizontal(|ui| {
+                    ui.label(title);
+                    if !searching
+                        && let Some(filter) = filter
+                        && ui
+                            .small_button(icons::CLEAR)
+                            .on_hover_text("Show all file types")
+                            .clicked()
+                    {
+                        act.toggle_category = Some(filter.map.category);
+                    }
+                });
                 ui.add_space(2.0);
                 if ids.is_empty() {
                     ui.weak(if searching { "No matches" } else { "No files" });
@@ -647,14 +782,57 @@ impl FoldarionApp {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         for &id in ids {
                             let share = tree.node(id).size as f32 / max as f32;
-                            if item_row(ui, tree, id, share, *selected == Some(id), binary)
+                            let state = RowState {
+                                selected: *selected == Some(id),
+                                marked: marks.covers(tree, id),
+                            };
+                            if item_row(ui, tree, id, share, state, binary)
                                 .on_hover_text(tree.path_of(id).display().to_string())
                                 .clicked()
                             {
-                                act.reveal = Some(id);
+                                if ui.input(|i| i.modifiers.command) {
+                                    act.mark = Some(id);
+                                } else {
+                                    act.reveal = Some(id);
+                                }
                             }
                         }
                     });
+            });
+    }
+
+    /// Bar with the marked items, shown while there are any.
+    fn marks_ui(&self, ui: &mut egui::Ui, act: &mut FrameActions, binary: bool) {
+        let AppState::Loaded { tree, marks, .. } = &self.state else {
+            return;
+        };
+        if marks.is_empty() {
+            return;
+        }
+        let frame = style::bar_frame(ui);
+        egui::Panel::bottom("marks")
+            .frame(frame)
+            .show_inside(ui, |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let trash = style::danger_button(format!("{} Move to trash…", icons::TRASH));
+                    act.trash_marked = ui.add(trash).clicked();
+                    act.clear_marks = ui.button("Unmark all").clicked();
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let n = marks.ids().len();
+                        let total = format_bytes(marks.total_size(tree), binary);
+                        ui.label(egui::RichText::new(format!("Marked: {n}, {total}")).strong())
+                            .on_hover_ui(|ui| {
+                                for &id in marks.ids().iter().take(15) {
+                                    let path = tree.path_of(id).display().to_string();
+                                    let size = format_bytes(tree.node(id).size, binary);
+                                    ui.label(format!("{size}  {}", truncate_middle(&path, 70)));
+                                }
+                                if n > 15 {
+                                    ui.weak(format!("and {} more", n - 15));
+                                }
+                            });
+                    });
+                });
             });
     }
 
@@ -666,6 +844,7 @@ impl FoldarionApp {
         act: &mut FrameActions,
         opts: ViewOpts,
         search: &str,
+        keyboard: bool,
     ) {
         // Blocks matching the active search get an outline; the set mirrors the
         // (capped) results list so the map and the side panel agree.
@@ -684,14 +863,30 @@ impl FoldarionApp {
                 tree,
                 current,
                 selected,
+                categories,
+                filter,
+                marks,
                 ..
             } => {
-                treemap::legend_ui(ui, tree, *current, opts, treemap_cache);
-                let action =
-                    treemap::show(ui, tree, *current, *selected, opts, &matches, treemap_cache);
+                let filter = filter.as_ref().map(|f| &f.map);
+                let active = filter.map(|f| f.category);
+                if let Some(clicked) = treemap::legend_ui(ui, opts, categories, active) {
+                    act.toggle_category = Some(clicked);
+                }
+                let view = MapView {
+                    current: *current,
+                    selected: *selected,
+                    opts,
+                    matches: &matches,
+                    marks,
+                    filter,
+                    keyboard,
+                };
+                let action = treemap::show(ui, tree, &view, treemap_cache);
                 act.drill = act.drill.or(action.drill_into);
                 act.select = action.select;
-                act.trash = action.trash;
+                act.trash = act.trash.or(action.trash);
+                act.mark = act.mark.or(action.mark);
             }
             AppState::Scanning {
                 files,
@@ -755,7 +950,7 @@ impl FoldarionApp {
             }
             ui.add_space(28.0);
             ui.weak("On the map: double-click opens a folder, Backspace goes back up,");
-            ui.weak("right-click shows actions, arrow keys move the selection.");
+            ui.weak("right-click shows actions. Press ? for all keys.");
         });
     }
 
@@ -804,38 +999,97 @@ impl FoldarionApp {
             *selected = Some(id);
         }
 
-        // Move-to-trash: confirm, trash, then patch the tree in place — a full
-        // rescan can take minutes on a whole-disk tree (the Rescan button stays
-        // as the from-scratch fallback). A failure lands in `last_error`
-        // (status bar) — never silently ignored.
-        if let Some(id) = act.trash
-            && let AppState::Loaded { tree, .. } = &self.state
+        if let AppState::Loaded {
+            tree,
+            marks,
+            filter,
+            ..
+        } = &mut self.state
         {
-            let path = tree.path_of(id);
-            match crate::actions::confirm_and_trash(&path) {
-                TrashOutcome::Trashed => self.remove_node(id),
-                TrashOutcome::Failed(e) => self.last_error = Some(e),
-                TrashOutcome::Cancelled => {}
+            if let Some(category) = act.toggle_category {
+                *filter = match filter {
+                    Some(f) if f.map.category == category => None,
+                    _ => Some(ActiveFilter::new(tree, category)),
+                };
+            }
+            if act.clear_marks {
+                marks.clear();
+            }
+            if let Some(id) = act.mark {
+                if tree.path_is_exact(id) {
+                    marks.toggle(tree, id);
+                } else {
+                    self.last_error =
+                        Some("This name cannot be decoded, so the item cannot be deleted".into());
+                }
+            }
+            if act.trash_marked {
+                let ids = marks.ids().to_vec();
+                self.trash(&ids);
+            } else if let Some(id) = act.trash {
+                self.trash(&[id]);
             }
         }
     }
 
-    /// Patches the state after `id` was moved to the trash: detaches the
-    /// subtree, refreshes the derived data (largest files, volume numbers),
-    /// and drops caches that refer to the pre-detach tree.
-    fn remove_node(&mut self, id: NodeId) {
+    /// Asks to confirm, moves the nodes to the trash and patches the tree in
+    /// place — a full rescan can take minutes on a whole-disk tree (the Rescan
+    /// button stays as the from-scratch fallback). A failure lands in
+    /// `last_error` (status bar) — never silently ignored.
+    fn trash(&mut self, ids: &[NodeId]) {
+        let AppState::Loaded { tree, .. } = &self.state else {
+            return;
+        };
+        let paths: Vec<PathBuf> = ids.iter().map(|&id| tree.path_of(id)).collect();
+        let size = ids.iter().map(|&id| tree.node(id).size).sum();
+        let total = format_bytes(size, self.opts.binary);
+        if let TrashOutcome::Done { removed, error } =
+            crate::actions::confirm_and_trash(&paths, &total)
+        {
+            let removed: Vec<NodeId> = removed.into_iter().map(|i| ids[i]).collect();
+            self.remove_nodes(&removed);
+            if error.is_some() {
+                self.last_error = error;
+            }
+        }
+    }
+
+    /// Patches the state after `ids` were moved to the trash: detaches the
+    /// subtrees, refreshes the derived data, and drops caches that refer to the
+    /// pre-detach tree.
+    fn remove_nodes(&mut self, ids: &[NodeId]) {
         let AppState::Loaded {
             tree,
+            current,
             selected,
             top,
+            categories,
+            filter,
+            marks,
+            outline,
             ..
         } = &mut self.state
         else {
             return;
         };
-        tree.detach(id);
+        if ids.is_empty() {
+            return;
+        }
+        for &id in ids {
+            // The open folder itself may have been marked from above.
+            if is_inside(tree, *current, id) {
+                *current = tree.node(id).parent;
+            }
+            marks.forget(tree, id);
+            tree.detach(id);
+        }
+        outline.invalidate();
         *selected = None;
-        *top = largest_files(tree, TOP_FILES);
+        *top = largest_files(tree, TOP_FILES, |_| true);
+        *categories = category::totals(tree);
+        *filter = filter
+            .as_ref()
+            .map(|f| ActiveFilter::new(tree, f.map.category));
         // Re-read the free/used numbers without waiting for the usual interval.
         self.volumes.invalidate();
         // Cached layout and search results refer to the pre-detach tree.
@@ -868,6 +1122,7 @@ impl eframe::App for FoldarionApp {
             (SHOW_PERCENT_KEY, self.opts.show_percent),
             (SHOW_LEGEND_KEY, self.opts.show_legend),
             (SHOW_TOP_KEY, self.show_top),
+            (SHOW_TREE_KEY, self.show_tree),
             (ONE_VOLUME_KEY, self.one_volume),
         ] {
             storage.set_string(key, if on { "1" } else { "0" }.to_string());
@@ -895,12 +1150,23 @@ impl eframe::App for FoldarionApp {
         // Global keyboard shortcuts, ignored while a text field (search) is
         // focused so typing does not navigate. Arrows/Enter are handled inside
         // the treemap (also guarded there).
-        let typing = ui.ctx().egui_wants_keyboard_input();
+        let help_open = self.show_help;
+        let typing = help_open || ui.ctx().egui_wants_keyboard_input();
         let (mut go_up, mut esc) = (false, false);
         ui.input(|i| {
             go_up = !typing && i.key_pressed(egui::Key::Backspace);
             esc = !typing && i.key_pressed(egui::Key::Escape);
         });
+        let (help_key, find_key) = ui.input_mut(|i| {
+            // As text, so it works wherever "?" is on the keyboard layout.
+            let question = i.events.iter().any(|e| *e == egui::Event::Text("?".into()));
+            let help = i.key_pressed(egui::Key::F1) || (question && (help_open || !typing));
+            (help, i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
+        });
+        if help_key {
+            self.show_help = !help_open;
+        }
+        self.focus_search = find_key && !help_open;
 
         // Drag-and-drop a folder onto the window to scan it.
         let dropped_dir = ui.ctx().input(|i| {
@@ -948,15 +1214,27 @@ impl eframe::App for FoldarionApp {
             .frame(bar)
             .show_inside(ui, |ui| self.status_ui(ui, &mut act, opts.binary));
         self.details_ui(ui, opts.binary);
+        self.marks_ui(ui, &mut act, opts.binary);
+        self.outline_ui(ui, &mut act, opts);
         self.side_panel_ui(ui, &mut act, opts.binary, show_top, &search);
-        self.central_ui(ui, &mut act, opts, &search);
+        self.central_ui(ui, &mut act, opts, &search, !help_open);
         drop_overlay(ui);
+        if self.show_help {
+            self.show_help = !help_ui(ui.ctx());
+        }
 
-        // Esc: cancel a running scan, or clear the selection when loaded.
+        // Esc: cancel a running scan, or undo what is highlighted when loaded.
         if esc {
             match &mut self.state {
                 AppState::Scanning { .. } => act.cancel_scan = true,
-                AppState::Loaded { selected, .. } => *selected = None,
+                // First the selection, then the highlighted category.
+                AppState::Loaded {
+                    selected, filter, ..
+                } => {
+                    if selected.take().is_none() {
+                        *filter = None;
+                    }
+                }
                 AppState::Idle => {}
             }
         }
@@ -980,15 +1258,15 @@ impl eframe::App for FoldarionApp {
     }
 }
 
-/// The `n` largest files (not directories) in the tree, biggest first. Uses a
+/// The `n` largest files (not directories) that satisfy `keep`, biggest first. Uses a
 /// bounded min-heap so it stays O(nodes · log n) with O(n) extra memory.
-fn largest_files(tree: &Tree, n: usize) -> Vec<NodeId> {
+fn largest_files(tree: &Tree, n: usize, keep: impl Fn(&Node) -> bool) -> Vec<NodeId> {
     use std::cmp::Reverse;
     use std::collections::BinaryHeap;
 
     let mut heap: BinaryHeap<Reverse<(u64, NodeId)>> = BinaryHeap::with_capacity(n + 1);
     for (i, node) in tree.nodes.iter().enumerate() {
-        if node.is_dir || node.size == 0 {
+        if node.is_dir || node.size == 0 || !keep(node) {
             continue;
         }
         let entry = Reverse((node.size, i as NodeId));
@@ -1033,6 +1311,48 @@ fn scanning_stats(files: u64, started: Instant) -> String {
     format!("{} files/s · {elapsed:.0} s", format_count(rate as u64))
 }
 
+/// The keyboard and mouse help. Returns whether it was closed.
+fn help_ui(ctx: &egui::Context) -> bool {
+    let command = if cfg!(target_os = "macos") {
+        "Cmd"
+    } else {
+        "Ctrl"
+    };
+    let modal = egui::Modal::new(egui::Id::new("help")).show(ctx, |ui| {
+        ui.label(
+            egui::RichText::new("Keyboard and mouse")
+                .size(18.0)
+                .strong(),
+        );
+        ui.add_space(6.0);
+        egui::Grid::new("help_grid")
+            .num_columns(2)
+            .spacing([24.0, 8.0])
+            .show(ui, |ui| {
+                for (keys, action) in [
+                    ("Click", "Select a block"),
+                    ("Double-click, Enter", "Open a folder"),
+                    ("Backspace", "Go up one level"),
+                    ("Arrow keys", "Move the selection"),
+                    ("Right-click", "Reveal, copy path, move to trash"),
+                    (&format!("{command}+click, Space"), "Mark for deletion"),
+                    ("Click in the legend", "Highlight a file type"),
+                    (&format!("{command}+F"), "Search by name"),
+                    ("Esc", "Cancel the scan, clear the selection"),
+                    ("?, F1", "Show or hide this help"),
+                ] {
+                    ui.strong(keys);
+                    ui.label(action);
+                    ui.end_row();
+                }
+            });
+        ui.add_space(8.0);
+        ui.vertical_centered(|ui| ui.button("Close").clicked())
+            .inner
+    });
+    modal.inner || modal.should_close()
+}
+
 /// Highlights the window while something is dragged over it.
 fn drop_overlay(ui: &egui::Ui) {
     if ui.ctx().input(|i| i.raw.hovered_files.is_empty()) {
@@ -1045,7 +1365,7 @@ fn drop_overlay(ui: &egui::Ui) {
     painter.rect_stroke(
         rect.shrink(12.0),
         10.0,
-        egui::Stroke::new(3.0, style::ACCENT),
+        egui::Stroke::new(3.0_f32, style::ACCENT),
         egui::StrokeKind::Inside,
     );
     painter.text(
@@ -1057,6 +1377,13 @@ fn drop_overlay(ui: &egui::Ui) {
     );
 }
 
+/// How a side-panel row relates to the map.
+#[derive(Clone, Copy)]
+struct RowState {
+    selected: bool,
+    marked: bool,
+}
+
 /// A clickable side-panel row: name on the left, size on the right, over a bar
 /// showing `share` of the biggest entry.
 fn item_row(
@@ -1064,7 +1391,7 @@ fn item_row(
     tree: &Tree,
     id: NodeId,
     share: f32,
-    selected: bool,
+    state: RowState,
     binary: bool,
 ) -> egui::Response {
     use egui::text::{LayoutJob, TextWrapping};
@@ -1076,7 +1403,7 @@ fn item_row(
     let bytes = format_bytes(node.size, binary);
     response.widget_info(|| {
         let text = format!("{} {bytes}", node.name);
-        egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, text)
+        egui::WidgetInfo::selected(egui::WidgetType::Button, true, state.selected, text)
     });
     if !ui.is_rect_visible(rect) {
         return response;
@@ -1090,8 +1417,13 @@ fn item_row(
     if response.hovered() || response.has_focus() {
         painter.rect_filled(rect, 4.0, visuals.text_color().gamma_multiply(0.09));
     }
-    if selected {
-        let stroke = egui::Stroke::new(1.5, style::ACCENT);
+    if state.selected || state.marked {
+        let color = if state.marked {
+            style::DANGER
+        } else {
+            style::ACCENT
+        };
+        let stroke = egui::Stroke::new(1.5_f32, color);
         painter.rect_stroke(rect, 4.0, stroke, egui::StrokeKind::Inside);
     }
 
@@ -1377,6 +1709,7 @@ mod tests {
         let mut app = FoldarionApp {
             show_top: true,
             one_volume: false,
+            show_tree: false,
             ..Default::default()
         };
         app.opts.min_side = 11.5;
@@ -1390,7 +1723,7 @@ mod tests {
         let mut restored = FoldarionApp::default();
         restored.restore(&storage);
         assert!(restored.show_top && restored.opts.colorblind);
-        assert!(!restored.one_volume);
+        assert!(!restored.one_volume && !restored.show_tree);
         assert!(!restored.opts.show_percent && !restored.opts.show_legend);
         assert!(!restored.opts.binary);
         assert_eq!(restored.opts.min_side, 11.5);
@@ -1422,6 +1755,184 @@ mod tests {
             let (tree, _, selected) = h.loaded_state();
             assert_eq!(&*tree.node(selected.unwrap()).name, expected);
         }
+    }
+
+    /// Finds a node by name anywhere in the loaded tree.
+    fn find(h: &mut Harness, name: &str) -> NodeId {
+        let tree = h.loaded_state().0;
+        tree.nodes.iter().position(|n| &*n.name == name).unwrap() as NodeId
+    }
+
+    #[test]
+    fn marked_items_are_removed_together() {
+        let dir = sample_dir();
+        let mut h = Harness::loaded(dir.path());
+        let (sub, f0) = (find(&mut h, "sub"), find(&mut h, "f0"));
+        // Space marks the selected block.
+        *h.loaded_state().2 = Some(f0);
+        h.key(Key::Space);
+        h.app.apply_actions(FrameActions {
+            mark: Some(sub),
+            ..Default::default()
+        });
+        // Look into the marked folder, then remove everything marked.
+        h.app.apply_actions(FrameActions {
+            drill: Some(sub),
+            ..Default::default()
+        });
+        h.frame(vec![]);
+        let AppState::Loaded { marks, .. } = &h.app.state else {
+            panic!("no tree loaded");
+        };
+        assert_eq!(marks.ids(), [f0, sub]);
+        h.app.remove_nodes(&[f0, sub]);
+
+        let AppState::Loaded {
+            tree,
+            current,
+            marks,
+            top,
+            ..
+        } = &h.app.state
+        else {
+            panic!("no tree loaded");
+        };
+        assert_eq!(*current, tree.root(), "the open folder is gone");
+        assert_eq!(tree.node(tree.root()).size, 19 * 1000);
+        assert!(marks.is_empty());
+        assert_eq!(top.len(), 19);
+        h.frame(vec![]);
+    }
+
+    #[test]
+    fn command_click_marks_instead_of_selecting() {
+        let dir = sample_dir();
+        let mut h = Harness::loaded(dir.path());
+        let pos = Pos2::new(400.0, 400.0);
+        for pressed in [true, false] {
+            h.frame_with(RawInput {
+                modifiers: Modifiers::COMMAND,
+                events: vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::COMMAND,
+                    },
+                ],
+                ..Default::default()
+            });
+        }
+        assert!(h.loaded_state().2.is_none());
+        let AppState::Loaded { marks, .. } = &h.app.state else {
+            panic!("no tree loaded");
+        };
+        assert_eq!(marks.ids().len(), 1);
+    }
+
+    #[test]
+    fn folder_tree_opens_folders_and_follows_the_map() {
+        let dir = sample_dir();
+        let mut h = Harness::loaded(dir.path());
+        let sub = find(&mut h, "sub");
+        // Find the first rows: the root, then "sub" as the largest entry.
+        let first_row = (100..300)
+            .step_by(4)
+            .map(|y| Pos2::new(120.0, y as f32))
+            .find(|&pos| {
+                // Pause, or the clicks count as double clicks.
+                (0..30).for_each(|_| h.frame(vec![]));
+                h.click(pos);
+                h.loaded_state().1 == sub
+            });
+        let pos = first_row.expect("the tree lists the folder");
+        h.frame(vec![]);
+
+        // Selecting inside the folder unfolds it; its file is the next row.
+        let x = find(&mut h, "x");
+        *h.loaded_state().2 = Some(x);
+        h.frame(vec![]);
+        *h.loaded_state().2 = None;
+        h.click(pos + Vec2::new(0.0, 22.0));
+        let (_, current, selected) = h.loaded_state();
+        assert_eq!((current, *selected), (sub, Some(x)));
+
+        // Removing the folder removes its rows.
+        h.app.remove_nodes(&[sub]);
+        h.frame(vec![]);
+        h.click(pos);
+        assert_ne!(*h.loaded_state().2, Some(x));
+    }
+
+    #[test]
+    fn category_filter_toggles_and_follows_removals() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, size) in [("a.mp4", 500), ("b.mkv", 300), ("c.zip", 900)] {
+            std::fs::write(dir.path().join(name), vec![0; size]).unwrap();
+        }
+        let mut h = Harness::loaded(dir.path());
+        let toggle = || FrameActions {
+            toggle_category: Some(Category::Video),
+            ..Default::default()
+        };
+        let state = |h: &Harness| match &h.app.state {
+            AppState::Loaded { filter, .. } => {
+                filter.as_ref().map(|f| (f.map.bytes_in(0), f.top.len()))
+            }
+            _ => panic!("no tree loaded"),
+        };
+        h.app.apply_actions(toggle());
+        h.frame(vec![]);
+        assert_eq!(state(&h), Some((800, 2)));
+
+        let a = find(&mut h, "a.mp4");
+        h.app.remove_nodes(&[a]);
+        assert_eq!(state(&h), Some((300, 1)));
+
+        h.app.apply_actions(toggle());
+        assert_eq!(state(&h), None);
+        h.app.apply_actions(toggle());
+        h.key(Key::Escape);
+        assert_eq!(state(&h), None);
+    }
+
+    #[test]
+    fn help_opens_with_question_mark_and_blocks_map_keys() {
+        let dir = sample_dir();
+        let mut h = Harness::loaded(dir.path());
+        h.frame(vec![Event::Text("?".into())]);
+        assert!(h.app.show_help);
+        h.frame(vec![]);
+        h.key(Key::ArrowRight);
+        assert!(h.loaded_state().2.is_none(), "the map is behind the help");
+        h.key(Key::Escape);
+        h.frame(vec![]);
+        assert!(!h.app.show_help);
+        h.key(Key::ArrowRight);
+        assert!(h.loaded_state().2.is_some());
+    }
+
+    #[test]
+    fn command_f_focuses_the_search() {
+        let dir = sample_dir();
+        let mut h = Harness::loaded(dir.path());
+        h.frame_with(RawInput {
+            modifiers: Modifiers::COMMAND,
+            events: vec![Event::Key {
+                key: Key::F,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::COMMAND,
+            }],
+            ..Default::default()
+        });
+        // While typing, "?" is text and does not open the help.
+        h.frame(vec![Event::Text("a?".into())]);
+        h.frame(vec![Event::Text("?".into())]);
+        assert_eq!(h.app.search, "a??");
+        assert!(!h.app.show_help);
     }
 
     #[test]

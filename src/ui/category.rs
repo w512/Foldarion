@@ -2,7 +2,7 @@
 //! scheme. Grouping keeps the colors few and clearly distinct, which coloring
 //! every extension separately cannot do.
 
-use crate::model::Node;
+use crate::model::{Node, NodeId, Tree};
 use eframe::egui::Color32;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -38,7 +38,7 @@ impl Category {
         if node.is_dir {
             Category::Folder
         } else {
-            Self::of_extension(&ext_of(&node.name))
+            with_extension(&node.name, Self::of_extension)
         }
     }
 
@@ -131,12 +131,62 @@ impl Category {
     }
 }
 
-/// Lowercased extension of a file name (`""` if none).
-fn ext_of(name: &str) -> String {
-    name.rsplit_once('.')
-        .map(|(_, e)| e)
-        .unwrap_or("")
-        .to_ascii_lowercase()
+/// Longest extension [`Category::of_extension`] knows ("safetensors").
+const MAX_EXT: usize = 11;
+
+/// Calls `f` with the lowercased extension of a file name, or `""` if there is
+/// none or it is too long to be a known one. Does not allocate: this runs over
+/// every file of the tree.
+fn with_extension<T>(name: &str, f: impl FnOnce(&str) -> T) -> T {
+    let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
+    let mut buf = [0u8; MAX_EXT];
+    let Some(lower) = buf.get_mut(..ext.len()) else {
+        return f("");
+    };
+    lower.copy_from_slice(ext.as_bytes());
+    lower.make_ascii_lowercase();
+    f(std::str::from_utf8(lower).unwrap_or(""))
+}
+
+/// Total size of the files of each category in the whole tree, largest first.
+/// Categories without files are left out.
+pub fn totals(tree: &Tree) -> Vec<(Category, u64)> {
+    let mut sums = std::collections::BTreeMap::new();
+    for node in tree.nodes.iter().filter(|n| !n.is_dir && n.size > 0) {
+        *sums.entry(Category::of(node)).or_insert(0) += node.size;
+    }
+    let mut out: Vec<(Category, u64)> = sums.into_iter().collect();
+    out.sort_by_key(|&(_, size)| std::cmp::Reverse(size));
+    out
+}
+
+/// Tells how much of one category each file or folder contains.
+pub struct CategoryFilter {
+    pub category: Category,
+    /// By node id: bytes of that category in the node's subtree.
+    bytes: Vec<u64>,
+}
+
+impl CategoryFilter {
+    pub fn new(tree: &Tree, category: Category) -> Self {
+        let mut bytes: Vec<u64> = tree
+            .nodes
+            .iter()
+            .map(|n| {
+                let own = !n.is_dir && Category::of(n) == category;
+                if own { n.size } else { 0 }
+            })
+            .collect();
+        // Parents precede their children (see `aggregate_sizes`).
+        for id in (1..bytes.len()).rev() {
+            bytes[tree.nodes[id].parent as usize] += bytes[id];
+        }
+        Self { category, bytes }
+    }
+
+    pub fn bytes_in(&self, id: NodeId) -> u64 {
+        self.bytes[id as usize]
+    }
 }
 
 #[cfg(test)]
@@ -166,6 +216,41 @@ mod tests {
         assert_eq!(of("strange.xyz"), Category::Other);
         // The name of a folder says nothing about its content.
         assert_eq!(Category::of(&node("site.zip", true)), Category::Folder);
+    }
+
+    #[test]
+    fn sums_and_filters_by_category() {
+        // root(0) -> [dir(1) -> [a.mp4(2) = 1, b.zip(3) = 1], c.MKV(4) = 1]
+        let mut nodes = vec![
+            node("root", true),
+            node("dir", true),
+            node("a.mp4", false),
+            node("b.zip", false),
+            node("c.MKV", false),
+        ];
+        nodes[2].parent = 1;
+        nodes[3].parent = 1;
+        let tree = Tree {
+            nodes,
+            root: 0,
+            root_path: "/r".into(),
+        };
+        assert_eq!(
+            totals(&tree),
+            [(Category::Video, 2), (Category::Archive, 1)]
+        );
+        let filter = CategoryFilter::new(&tree, Category::Video);
+        let bytes: Vec<u64> = (0..5).map(|id| filter.bytes_in(id)).collect();
+        assert_eq!(bytes, [2, 1, 1, 0, 1]);
+    }
+
+    #[test]
+    fn unusual_extensions_are_handled() {
+        let of = |name| Category::of(&node(name, false));
+        assert_eq!(of("model.SafeTensors"), Category::Data);
+        assert_eq!(of("x.a-very-long-extension"), Category::Other);
+        assert_eq!(of("naïve.café"), Category::Other);
+        assert_eq!(of("trailing."), Category::Other);
     }
 
     #[test]

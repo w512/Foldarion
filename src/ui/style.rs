@@ -9,6 +9,9 @@ use eframe::egui::{
 /// Brand color: primary buttons, meters, focus and drop highlights.
 pub const ACCENT: Color32 = Color32::from_rgb(63, 111, 216);
 
+/// Marks and buttons for deleting things.
+pub const DANGER: Color32 = Color32::from_rgb(214, 58, 58);
+
 /// Registers the icon font and both themes. Call once at startup.
 pub fn install(ctx: &egui::Context) {
     icons::install(ctx);
@@ -77,19 +80,19 @@ fn light() -> egui::Visuals {
 fn themed(mut v: egui::Visuals, p: &Palette) -> egui::Visuals {
     v.panel_fill = p.panel;
     v.window_fill = p.window;
-    v.window_stroke = Stroke::new(1.0, p.line);
+    v.window_stroke = Stroke::new(1.0_f32, p.line);
     v.window_corner_radius = CornerRadius::same(8);
     v.menu_corner_radius = CornerRadius::same(8);
     v.extreme_bg_color = p.field;
     v.hyperlink_color = p.link;
     v.weak_text_color = Some(p.weak);
     v.selection.bg_fill = ACCENT;
-    v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+    v.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
 
     let radius = CornerRadius::same(6);
     let w = &mut v.widgets;
-    w.noninteractive.bg_stroke = Stroke::new(1.0, p.line);
-    w.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
+    w.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.line);
+    w.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text);
     w.noninteractive.corner_radius = radius;
     for (state, fill, text) in [
         (&mut w.inactive, p.button, p.text),
@@ -100,14 +103,14 @@ fn themed(mut v: egui::Visuals, p: &Palette) -> egui::Visuals {
         state.bg_fill = fill;
         state.weak_bg_fill = fill;
         state.bg_stroke = Stroke::NONE;
-        state.fg_stroke = Stroke::new(1.0, text);
+        state.fg_stroke = Stroke::new(1.0_f32, text);
         state.corner_radius = radius;
         state.expansion = 0.0;
     }
     // Checkboxes, radio buttons and slider rails are small: make them stand out.
     w.inactive.bg_fill = p.active;
     // Text fields take their outline from the widget state.
-    w.inactive.bg_stroke = Stroke::new(1.0, p.line);
+    w.inactive.bg_stroke = Stroke::new(1.0_f32, p.line);
     v
 }
 
@@ -121,6 +124,11 @@ pub fn bar_frame(ui: &egui::Ui) -> egui::Frame {
 /// The accent-colored button for a screen's main action.
 pub fn primary_button(text: String) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text).color(Color32::WHITE)).fill(ACCENT)
+}
+
+/// The button of a destructive action.
+pub fn danger_button(text: String) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(text).color(Color32::WHITE)).fill(DANGER)
 }
 
 /// A thin horizontal bar filled to `share` (`0..=1`).

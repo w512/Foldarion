@@ -16,11 +16,14 @@ mod volumes;
 use eframe::egui;
 
 fn main() -> eframe::Result {
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon/icon.png"))
+        .expect("the embedded icon is a valid PNG");
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1000.0, 700.0])
             .with_min_inner_size([640.0, 480.0])
-            .with_title("Foldarion"),
+            .with_title("Foldarion")
+            .with_icon(icon),
         ..Default::default()
     };
 

@@ -7,9 +7,9 @@
 
 use crate::actions;
 use crate::layout::{LRect, squarify};
-use crate::model::{Node, NodeId, Tree};
-use crate::ui::category::Category;
-use crate::ui::icons;
+use crate::model::{Marks, Node, NodeId, Tree};
+use crate::ui::category::{Category, CategoryFilter};
+use crate::ui::{icons, style};
 use crate::util::{format_bytes, truncate_end};
 use eframe::egui::text::{LayoutJob, TextWrapping};
 use eframe::egui::{
@@ -134,20 +134,14 @@ pub struct TreemapCache {
     /// Level shown last frame and when it last changed — drives the animation.
     last_level: Option<NodeId>,
     anim_start: f64,
-    /// Cached "by file type" legend categories for the given level.
-    legend: Option<(NodeId, LegendCats)>,
 }
 
-/// File categories shown on the map with their aggregate sizes, largest first.
-type LegendCats = Vec<(Category, u64)>;
-
 impl TreemapCache {
-    /// Drops the cached layout and legend after the tree changed in place
+    /// Drops the cached layout after the tree changed in place
     /// (e.g. a subtree was detached), so the next frame rebuilds from fresh
     /// data even though the level and widget size are unchanged.
     pub fn invalidate(&mut self) {
         self.key = None;
-        self.legend = None;
     }
 }
 
@@ -171,22 +165,41 @@ pub struct TreemapAction {
     pub drill_into: Option<NodeId>,
     /// Selection change (single click, arrow key, or click on empty space).
     pub select: SelectAction,
-    /// Move this node to the trash (context menu) — the app confirms and rescans.
+    /// Move this node to the trash (context menu) — the app asks to confirm.
     pub trash: Option<NodeId>,
+    /// Mark or unmark this node for a joint move to the trash.
+    pub mark: Option<NodeId>,
 }
 
-/// Draws the treemap of `current`'s children and returns the requested actions.
-/// `selected` is the currently selected node (highlighted), if any; `matches`
-/// is the set of nodes matching the active search (empty when not searching).
+/// What to show and how; owned by the app and passed in each frame.
+pub struct MapView<'a> {
+    /// The folder whose content is shown.
+    pub current: NodeId,
+    /// The highlighted node, if any.
+    pub selected: Option<NodeId>,
+    pub opts: ViewOpts,
+    /// Nodes matching the active search (empty when not searching).
+    pub matches: &'a HashSet<NodeId>,
+    pub marks: &'a Marks,
+    /// Dims everything that has nothing of this category inside.
+    pub filter: Option<&'a CategoryFilter>,
+    /// Whether keys control the map (not while typing or in a dialog).
+    pub keyboard: bool,
+}
+
+/// Draws the treemap of the current folder and returns the requested actions.
 pub fn show(
     ui: &mut egui::Ui,
     tree: &Tree,
-    current: NodeId,
-    selected: Option<NodeId>,
-    opts: ViewOpts,
-    matches: &HashSet<NodeId>,
+    view: &MapView,
     cache: &mut TreemapCache,
 ) -> TreemapAction {
+    let &MapView {
+        current,
+        selected,
+        opts,
+        ..
+    } = view;
     let size = ui.available_size();
     let (response, painter) = ui.allocate_painter(size, Sense::click());
     let rect = response.rect;
@@ -271,8 +284,18 @@ pub fn show(
             // A darker backdrop makes the nested cells stand out inside it.
             fill = mix(fill, Color32::BLACK, 0.4);
         }
+        let dimmed = view.filter.is_some_and(|f| f.bytes_in(cell.id) == 0);
+        if dimmed {
+            fill = mix(fill, ui.visuals().panel_fill, 0.8);
+        }
+        if view.marks.covers(tree, cell.id) {
+            fill = mix(fill, Color32::BLACK, 0.6);
+        }
         // Picked before the hover tint so the text does not flip under the mouse.
-        let text = text_color_for(fill);
+        let mut text = text_color_for(fill);
+        if dimmed {
+            text = mix(text, fill, 0.5);
+        }
         if hovered == Some(cell.id) {
             fill = mix(fill, Color32::WHITE, 0.16);
         }
@@ -282,11 +305,20 @@ pub fn show(
 
         // Highlight blocks matching the active search (the same capped result
         // set the side panel lists, so map and panel stay in sync).
-        if matches.contains(&cell.id) {
+        if view.matches.contains(&cell.id) {
             painter.rect_stroke(
                 inner,
                 block_radius(inner),
-                Stroke::new(2.0, Color32::from_rgb(255, 214, 64)),
+                Stroke::new(2.0_f32, Color32::from_rgb(255, 214, 64)),
+                StrokeKind::Inside,
+            );
+        }
+
+        if view.marks.ids().contains(&cell.id) {
+            painter.rect_stroke(
+                inner,
+                block_radius(inner),
+                Stroke::new(3.0_f32, style::DANGER),
                 StrokeKind::Inside,
             );
         }
@@ -305,35 +337,39 @@ pub fn show(
         painter.rect_stroke(
             r,
             block_radius(r),
-            Stroke::new(3.5, Color32::from_black_alpha(170)),
+            Stroke::new(3.5_f32, Color32::from_black_alpha(170)),
             StrokeKind::Inside,
         );
         painter.rect_stroke(
             r,
             block_radius(r),
-            Stroke::new(2.0, Color32::WHITE),
+            Stroke::new(2.0_f32, Color32::WHITE),
             StrokeKind::Inside,
         );
     }
 
-    handle_pointer(&response, tree, hovered, opts.binary, &mut action, cache);
-    handle_keyboard(ui, tree, current, selected, min_side, cache, &mut action);
-    hover_tooltip(&response, tree, hovered, opts.binary);
+    handle_pointer(&response, tree, hovered, view, &mut action, cache);
+    if view.keyboard {
+        handle_keyboard(ui, tree, view, min_side, cache, &mut action);
+    }
+    hover_tooltip(&response, tree, hovered, view);
 
     action
 }
 
 /// Mouse interaction: single-click selects, double-click drills into a dir,
-/// right-click opens the context menu for the block under the cursor.
+/// Cmd/Ctrl-click marks, right-click opens the context menu for the block.
 fn handle_pointer(
     response: &egui::Response,
     tree: &Tree,
     hovered: Option<NodeId>,
-    binary: bool,
+    view: &MapView,
     action: &mut TreemapAction,
     cache: &mut TreemapCache,
 ) {
-    if response.double_clicked()
+    if response.clicked() && response.ctx.input(|i| i.modifiers.command) {
+        action.mark = hovered;
+    } else if response.double_clicked()
         && let Some(id) = hovered
         && tree.node(id).is_dir
     {
@@ -359,62 +395,102 @@ fn handle_pointer(
             ui.close();
             return;
         };
-        let path = tree.path_of(id);
-        // A lossily-decoded segment means `path` does not name the real file —
-        // acting on it would hit the wrong target, so path actions are disabled.
-        let path_exact = tree.path_is_exact(id);
-        const LOSSY_NOTE: &str = "The real name contains characters that could not \
-                                  be decoded, so the path cannot be reconstructed.";
-        ui.label(truncated_menu_title(tree, id, binary));
-        ui.separator();
-        if ui
-            .add_enabled(
-                path_exact,
-                egui::Button::new(format!("{} Reveal in file manager", icons::REVEAL)),
-            )
-            .on_disabled_hover_text(LOSSY_NOTE)
-            .clicked()
-        {
-            actions::reveal_in_file_manager(&path);
-            ui.close();
-        }
-        if ui
-            .add_enabled(
-                path_exact,
-                egui::Button::new(format!("{} Copy path", icons::COPY)),
-            )
-            .on_disabled_hover_text(LOSSY_NOTE)
-            .clicked()
-        {
-            ui.ctx().copy_text(path.display().to_string());
-            ui.close();
-        }
-        ui.separator();
-        if ui
-            .add_enabled(
-                path_exact,
-                egui::Button::new(format!("{} Move to trash…", icons::TRASH)),
-            )
-            .on_disabled_hover_text(LOSSY_NOTE)
-            .clicked()
-        {
-            action.trash = Some(id);
-            ui.close();
-        }
+        let asked = item_menu(ui, tree, id, view.marks, view.opts.binary);
+        action.mark = action.mark.or(asked.mark);
+        action.trash = action.trash.or(asked.trash);
     });
 }
 
+/// What was picked in [`item_menu`] and is up to the app to do.
+#[derive(Default)]
+pub struct MenuAction {
+    pub mark: Option<NodeId>,
+    pub trash: Option<NodeId>,
+}
+
+/// Content of the context menu of a file or folder.
+pub fn item_menu(
+    ui: &mut egui::Ui,
+    tree: &Tree,
+    id: NodeId,
+    marks: &Marks,
+    binary: bool,
+) -> MenuAction {
+    let mut action = MenuAction::default();
+    let path = tree.path_of(id);
+    // A lossily-decoded segment means `path` does not name the real file —
+    // acting on it would hit the wrong target, so path actions are disabled.
+    let path_exact = tree.path_is_exact(id);
+    const LOSSY_NOTE: &str = "The real name contains characters that could not \
+                                  be decoded, so the path cannot be reconstructed.";
+    ui.label(truncated_menu_title(tree, id, binary));
+    ui.separator();
+    if ui
+        .add_enabled(
+            path_exact,
+            egui::Button::new(format!("{} Reveal in file manager", icons::REVEAL)),
+        )
+        .on_disabled_hover_text(LOSSY_NOTE)
+        .clicked()
+    {
+        actions::reveal_in_file_manager(&path);
+        ui.close();
+    }
+    if ui
+        .add_enabled(
+            path_exact,
+            egui::Button::new(format!("{} Copy path", icons::COPY)),
+        )
+        .on_disabled_hover_text(LOSSY_NOTE)
+        .clicked()
+    {
+        ui.ctx().copy_text(path.display().to_string());
+        ui.close();
+    }
+    // The scanned folder itself is not up for deletion.
+    if id == tree.root() {
+        return action;
+    }
+    ui.separator();
+    let mark_label = if marks.covers(tree, id) {
+        "Unmark"
+    } else {
+        "Mark for deletion"
+    };
+    if ui
+        .add_enabled(path_exact, egui::Button::new(mark_label))
+        .on_disabled_hover_text(LOSSY_NOTE)
+        .clicked()
+    {
+        action.mark = Some(id);
+        ui.close();
+    }
+    if ui
+        .add_enabled(
+            path_exact,
+            egui::Button::new(format!("{} Move to trash…", icons::TRASH)),
+        )
+        .on_disabled_hover_text(LOSSY_NOTE)
+        .clicked()
+    {
+        action.trash = Some(id);
+        ui.close();
+    }
+    action
+}
+
 /// Keyboard: arrows move the selection to the nearest top-level block, Enter
-/// drills into the selected directory. (Backspace/Esc are handled by the app.)
+/// drills into the selected directory, Space marks the selected block.
+/// (Backspace/Esc are handled by the app.)
 fn handle_keyboard(
     ui: &egui::Ui,
     tree: &Tree,
-    current: NodeId,
-    selected: Option<NodeId>,
+    view: &MapView,
     min_side: f32,
     cache: &TreemapCache,
     action: &mut TreemapAction,
 ) {
+    let (current, selected) = (view.current, view.selected);
     // Don't steal keys while a text field (e.g. search) is focused.
     if ui.ctx().egui_wants_keyboard_input() {
         return;
@@ -458,6 +534,10 @@ fn handle_keyboard(
         }
     }
 
+    if ui.input(|i| i.key_pressed(Key::Space)) {
+        action.mark = selected;
+    }
+
     if ui.input(|i| i.key_pressed(Key::Enter)) {
         // Enter drills into the selected directory (may be a grandchild — that is
         // a convenient two-level jump).
@@ -476,8 +556,9 @@ fn handle_keyboard(
 }
 
 /// Persistent hover tooltip: path, size, and shares of parent and root.
-fn hover_tooltip(response: &egui::Response, tree: &Tree, hovered: Option<NodeId>, binary: bool) {
+fn hover_tooltip(response: &egui::Response, tree: &Tree, hovered: Option<NodeId>, view: &MapView) {
     let Some(id) = hovered else { return };
+    let binary = view.opts.binary;
     let node = tree.node(id);
     let path = tree.path_of(id);
     let parent_size = tree.node(node.parent).size.max(1);
@@ -520,6 +601,13 @@ fn hover_tooltip(response: &egui::Response, tree: &Tree, hovered: Option<NodeId>
                 ui.weak("Share of total");
                 ui.label(format!("{share_root:.1}%"));
                 ui.end_row();
+                if let Some(filter) = view.filter
+                    && node.is_dir
+                {
+                    ui.weak(format!("{} inside", filter.category.label()));
+                    ui.strong(format_bytes(filter.bytes_in(id), binary));
+                    ui.end_row();
+                }
                 if let Some((files, dirs)) = child_counts {
                     ui.weak("Contains");
                     ui.label(format!("{files} files, {dirs} folders"));
@@ -602,7 +690,7 @@ fn truncated_menu_title(tree: &Tree, id: NodeId, binary: bool) -> String {
 }
 
 /// A node's name for display; the filesystem root has an empty one.
-fn display_name(node: &Node) -> &str {
+pub fn display_name(node: &Node) -> &str {
     if node.name.is_empty() {
         "/"
     } else {
@@ -808,38 +896,55 @@ fn viridis(g: f32) -> Color32 {
     )
 }
 
-/// Renders a one-line legend for the active color scheme above the map. For
-/// "By file type" it lists the categories present on the map
-/// (cached per level in `cache`); for "Heat" a size gradient; for "Rank" a
-/// short note.
+/// One clickable category of the legend. Swatch and text are a single widget,
+/// so wrapping never separates them.
+fn legend_entry(ui: &mut egui::Ui, color: Color32, text: &str, active: bool) -> egui::Response {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER);
+    let size = Vec2::new(28.0 + galley.size().x, galley.size().y + 4.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, active, text)
+    });
+
+    let visuals = ui.visuals();
+    let highlighted = active || response.hovered() || response.has_focus();
+    if highlighted {
+        let fill = visuals.widgets.hovered.weak_bg_fill;
+        ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
+    }
+    let text_color = if highlighted {
+        visuals.strong_text_color()
+    } else {
+        visuals.weak_text_color()
+    };
+    let swatch = Rect::from_center_size(
+        Pos2::new(rect.min.x + 11.0, rect.center().y),
+        Vec2::splat(10.0),
+    );
+    ui.painter()
+        .rect_filled(swatch, CornerRadius::same(3), color);
+    ui.painter()
+        .galley(rect.min + Vec2::new(22.0, 2.0), galley, text_color);
+    response
+}
+
+/// Renders the legend of the active color scheme above the map. For "By file
+/// type" it lists `categories` (those of the whole scan with their sizes) and
+/// returns the one that was clicked, to toggle highlighting it.
 pub fn legend_ui(
     ui: &mut egui::Ui,
-    tree: &Tree,
-    current: NodeId,
     opts: ViewOpts,
-    cache: &mut TreemapCache,
-) {
+    categories: &[(Category, u64)],
+    active: Option<Category>,
+) -> Option<Category> {
     if !opts.show_legend {
-        return;
+        return None;
     }
-    // Swatch and text are one widget, so wrapping never separates them.
-    let entry = |ui: &mut egui::Ui, color: Color32, text: &str| {
-        let font = egui::TextStyle::Body.resolve(ui.style());
-        let text_color = ui.visuals().weak_text_color();
-        let galley = ui
-            .painter()
-            .layout_no_wrap(text.to_owned(), font, text_color);
-        let size = Vec2::new(16.0 + galley.size().x, galley.size().y);
-        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-        let swatch = Rect::from_center_size(
-            Pos2::new(rect.min.x + 5.0, rect.center().y),
-            Vec2::splat(10.0),
-        );
-        ui.painter()
-            .rect_filled(swatch, CornerRadius::same(3), color);
-        ui.painter()
-            .galley(rect.min + Vec2::new(16.0, 0.0), galley, text_color);
-    };
+    let mut clicked = None;
     ui.horizontal_wrapped(|ui| {
         ui.weak(opts.scheme.label());
         ui.separator();
@@ -848,12 +953,24 @@ pub fn legend_ui(
                 ui.weak("each item has its own color, largest first");
             }
             ColorScheme::Type => {
-                if cache.legend.as_ref().is_none_or(|(n, _)| *n != current) {
-                    cache.legend = Some((current, categories_on_map(tree, current)));
-                }
-                let (_, cats) = cache.legend.as_ref().expect("filled above");
-                for (category, _) in cats {
-                    entry(ui, category.color(opts.colorblind), category.label());
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for &(category, size) in categories {
+                    let color = category.color(opts.colorblind);
+                    let on = active == Some(category);
+                    let hint = if on {
+                        "click to show everything again"
+                    } else {
+                        "click to highlight"
+                    };
+                    if legend_entry(ui, color, category.label(), on)
+                        .on_hover_text(format!(
+                            "{} in total, {hint}",
+                            format_bytes(size, opts.binary)
+                        ))
+                        .clicked()
+                    {
+                        clicked = Some(category);
+                    }
                 }
             }
             ColorScheme::Heat => {
@@ -872,27 +989,7 @@ pub fn legend_ui(
             }
         }
     });
-}
-
-/// Categories of the blocks the map can show, by aggregate size: `current`'s
-/// children and, for folders, their children (the nested level).
-fn categories_on_map(tree: &Tree, current: NodeId) -> LegendCats {
-    use std::collections::HashMap;
-    let mut by_cat: HashMap<Category, u64> = HashMap::new();
-    let mut add = |node: &Node| {
-        if node.size > 0 {
-            *by_cat.entry(Category::of(node)).or_default() += node.size;
-        }
-    };
-    for child in tree.children(current) {
-        add(tree.node(child));
-        for nested in tree.children(child) {
-            add(tree.node(nested));
-        }
-    }
-    let mut v: LegendCats = by_cat.into_iter().collect();
-    v.sort_by_key(|&(category, size)| (std::cmp::Reverse(size), category));
-    v
+    clicked
 }
 
 /// Opaque blend from `a` (`t == 0`) to `b` (`t == 1`).
