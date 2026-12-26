@@ -9,6 +9,8 @@
 - Scan a folder, a whole mounted volume, or a folder dropped into the window.
 - Parallel scanning in the background: the interface stays responsive and shows the number of files, the speed and the current path; a scan can be cancelled.
 - A squarified treemap with labels, hover highlighting, a tooltip (full path, size, share) and a threshold for small blocks.
+- A choice of map depth: 2, 3 or 4 nested levels, or all of them down to single files (the **View** menu).
+- Rescanning a single folder from the context menu: the map stays usable, and the selection and marks are kept.
 - Moving around the tree: breadcrumbs, going up, double-clicking a folder, and keyboard control.
 - A folder tree to the left of the map: items are sorted by size, and the list and the map follow each other. It can be hidden in the **View** menu.
 - Search by name, a panel with the 30 largest files, three color schemes, light, dark and system themes, binary and decimal units, and a colorblind-safe palette.
@@ -54,7 +56,8 @@ The finished app is `target/dist/Foldarion.app`; you can move it to Applications
 | Open a folder | double-click its block, or `Enter` for the selected folder |
 | Open a folder or show a file from the tree | click its row; the arrow or a double click unfolds it |
 | Go up one level | the button in the breadcrumbs or `Backspace` |
-| Move the selection | arrow keys |
+| Move the selection on the map | arrow keys |
+| Walk the folder tree with the keyboard | click the tree or press `T`, then `↑` `↓`; `→` `←` or `Enter` unfold and fold; `T` or a click on the map gives the arrow keys back to the map |
 | Open the context menu | right-click |
 | Mark for deletion or unmark | `Cmd`/`Ctrl` + click on a block or on a row of the tree or list, `Space` for the selected block |
 | Highlight a file type | click it in the legend of the **By file type** scheme |

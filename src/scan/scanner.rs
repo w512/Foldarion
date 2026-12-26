@@ -24,6 +24,8 @@ type SizedWalk = WalkDirGeneric<((), Option<u64>)>;
 /// Handle to a running scan: the update channel + the cancellation flag.
 pub struct ScanHandle {
     pub rx: Receiver<ScanUpdate>,
+    /// Whether other volumes are left out.
+    pub one_volume: bool,
     cancel: Arc<AtomicBool>,
 }
 
@@ -33,6 +35,7 @@ impl ScanHandle {
     pub fn from_receiver(rx: Receiver<ScanUpdate>) -> Self {
         Self {
             rx,
+            one_volume: true,
             cancel: Arc::default(),
         }
     }
@@ -63,6 +66,17 @@ impl Drop for ScanHandle {
 /// controlled via the returned [`ScanHandle`] (channel + cancellation).
 /// With `one_volume`, other volumes mounted below `root` are left out.
 pub fn spawn_scan(root: PathBuf, one_volume: bool) -> ScanHandle {
+    let root_is_fs_root = root == Path::new("/");
+    spawn(root, one_volume, root_is_fs_root)
+}
+
+/// Like [`spawn_scan`], for a folder of an already scanned tree rooted at
+/// `tree_root`: leaves out what a scan of the whole tree would.
+pub fn spawn_partial_scan(folder: PathBuf, tree_root: &Path, one_volume: bool) -> ScanHandle {
+    spawn(folder, one_volume, tree_root == Path::new("/"))
+}
+
+fn spawn(root: PathBuf, one_volume: bool, root_is_fs_root: bool) -> ScanHandle {
     let (tx, rx) = unbounded::<ScanUpdate>();
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_for_thread = Arc::clone(&cancel);
@@ -75,11 +89,15 @@ pub fn spawn_scan(root: PathBuf, one_volume: bool) -> ScanHandle {
             } else {
                 Vec::new()
             };
-            run_scan(root, excluded, &tx, &cancel_for_thread);
+            run_scan(root, excluded, root_is_fs_root, &tx, &cancel_for_thread);
         })
         .expect("failed to spawn scan thread");
 
-    ScanHandle { rx, cancel }
+    ScanHandle {
+        rx,
+        one_volume,
+        cancel,
+    }
 }
 
 /// Child names to drop when reading directory `dir` during a scan rooted at
@@ -128,10 +146,12 @@ fn is_pruned(path: &Path, root_is_fs_root: bool) -> bool {
     })
 }
 
-/// Walks `root` and sends the resulting tree. `excluded` folders are not read.
+/// Walks `root` and sends the resulting tree. `excluded` folders are not read,
+/// nor, if this is (a part of) a scan of `/`, what [`pruned_children`] drops.
 fn run_scan(
     root: PathBuf,
     mut excluded: Vec<PathBuf>,
+    root_is_fs_root: bool,
     tx: &Sender<ScanUpdate>,
     cancel: &AtomicBool,
 ) {
@@ -146,7 +166,7 @@ fn run_scan(
     let mut entries: u64 = 0;
     // Entries skipped due to per-item access errors (permissions, busy/system
     // files). Reported to the UI so the user knows the tree is incomplete.
-    let mut skipped: u64 = 0;
+    let mut skipped: Vec<NodeId> = Vec::new();
 
     // jwalk yields entries in depth-first order; following symlinks is disabled
     // by default (we do not dereference symlinks). The
@@ -154,7 +174,6 @@ fn run_scan(
     // regular file there and stash its length in `client_state`, so the (many,
     // slow) `stat` calls are spread across the pool instead of being made one by
     // one on this thread while consuming the iterator.
-    let root_is_fs_root = root == Path::new("/");
     // Mounts inside pruned subtrees (`/proc/…`, `/dev`) are never reached, so
     // reporting them as left-out volumes would only be noise.
     excluded.retain(|path| !is_pruned(path, root_is_fs_root));
@@ -205,8 +224,10 @@ fn run_scan(
         // Per-item access errors are ignored — the app does not crash.
         let entry = match entry {
             Ok(e) => e,
-            Err(_) => {
-                skipped += 1;
+            Err(e) => {
+                // It has no node of its own: blame the folder it is in.
+                let folder = e.depth().checked_sub(1).and_then(|d| stack.get(d));
+                skipped.push(folder.copied().unwrap_or(0));
                 continue;
             }
         };
@@ -215,9 +236,7 @@ fn run_scan(
         // is delivered as a normal entry with the error attached — jwalk does
         // not yield a separate `Err` item for it. Count it: its contents are
         // missing from the totals.
-        if entry.read_children_error.is_some() {
-            skipped += 1;
-        }
+        let mut unread = entry.read_children_error.is_some();
 
         let depth = entry.depth;
         let file_type = entry.file_type();
@@ -236,7 +255,7 @@ fn run_scan(
             // The worker's stat failed (permissions): the entry stays in the
             // tree (its name is known) but its size is missing, so it counts
             // toward `skipped` like other unreadable items.
-            skipped += 1;
+            unread = true;
             0
         };
         // `Owned` from `to_string_lossy` means the name was invalid UTF-8 and
@@ -248,6 +267,9 @@ fn run_scan(
         };
 
         let id = nodes.len() as NodeId;
+        if unread {
+            skipped.push(id);
+        }
         if depth == 0 {
             nodes.push(Node {
                 name,
@@ -263,6 +285,7 @@ fn run_scan(
         } else {
             // Guard against unexpected traversal order: skip if there is no valid parent.
             if stack.len() < depth {
+                skipped.retain(|&s| s != id);
                 continue;
             }
             let parent = stack[depth - 1];
@@ -303,6 +326,13 @@ fn run_scan(
     // the root itself could not be read (an empty *folder* still yields its root
     // node with no children and aggregates to size 0).
     if nodes.is_empty() {
+        let missing = root
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        if missing {
+            let _ = tx.send(ScanUpdate::Missing);
+            return;
+        }
         let _ = tx.send(ScanUpdate::Failed(
             "Root path is inaccessible or could not be read".into(),
         ));
@@ -337,9 +367,13 @@ mod tests {
     fn recv_done(handle: &ScanHandle) -> (Tree, u64) {
         loop {
             match handle.rx.recv().unwrap() {
-                ScanUpdate::Done { tree, skipped, .. } => return (tree, skipped),
+                ScanUpdate::Done { tree, skipped, .. } => {
+                    assert!(skipped.iter().all(|&id| (id as usize) < tree.nodes.len()));
+                    return (tree, skipped.len() as u64);
+                }
                 ScanUpdate::Progress { .. } => {}
                 ScanUpdate::Cancelled => panic!("unexpected cancellation"),
+                ScanUpdate::Missing => panic!("the folder is missing"),
                 ScanUpdate::Failed(e) => panic!("scan failed: {e}"),
             }
         }
@@ -577,6 +611,7 @@ mod tests {
         run_scan(
             root.to_path_buf(),
             excluded.clone(),
+            false,
             &tx,
             &AtomicBool::default(),
         );
@@ -608,7 +643,7 @@ mod tests {
         thread::scope(|scope| {
             scope.spawn(|| {
                 let tx = tx; // dropped at the end, which closes the channel
-                run_scan(root.to_path_buf(), Vec::new(), &tx, &cancel);
+                run_scan(root.to_path_buf(), Vec::new(), false, &tx, &cancel);
             });
             assert!(matches!(rx.recv(), Ok(ScanUpdate::Progress { .. })));
             cancel.store(true, Ordering::Relaxed);

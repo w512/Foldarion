@@ -67,11 +67,6 @@ impl Tree {
     }
 
     #[inline]
-    pub fn len(&self) -> usize {
-        self.nodes.len()
-    }
-
-    #[inline]
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty()
     }
@@ -103,12 +98,12 @@ impl Tree {
     /// Whether [`path_of`](Self::path_of) names the real file exactly: `false`
     /// if any segment between `id` and the root was lossily decoded from the
     /// OS encoding. The root itself is excluded — `path_of` uses the stored
-    /// `root_path`, not the root node's name.
+    /// `root_path`, not the root node's name. Removed nodes are never exact.
     pub fn path_is_exact(&self, id: NodeId) -> bool {
         let mut cur = id;
         while cur != self.root {
             let node = &self.nodes[cur as usize];
-            if node.name_lossy {
+            if node.name_lossy || node.name.is_empty() {
                 return false;
             }
             cur = node.parent;
@@ -157,18 +152,80 @@ impl Tree {
             cur = n.parent;
         }
 
-        // Blank the whole detached subtree (this also frees the name strings).
-        let mut stack = vec![id];
+        self.blank_below(id);
+        let node = &mut self.nodes[id as usize];
+        node.name = "".into();
+        node.size = 0;
+    }
+
+    /// Blanks everything inside `id`, which also frees the name strings. The
+    /// links stay, so a removed node can still be traced to where it was.
+    fn blank_below(&mut self, id: NodeId) {
+        let mut stack: Vec<NodeId> = self.children(id).collect();
         while let Some(n) = stack.pop() {
-            let mut child = self.nodes[n as usize].first_child;
-            while let Some(c) = child {
-                stack.push(c.get());
-                child = self.nodes[c.get() as usize].next_sibling;
-            }
+            stack.extend(self.children(n));
             let node = &mut self.nodes[n as usize];
             node.name = "".into();
             node.size = 0;
         }
+    }
+
+    /// Replaces the content of folder `id` with that of `fresh`, a new scan of
+    /// it, and corrects the sizes above. Everything inside gets new ids: node
+    /// `n` of `fresh` becomes the returned base plus `n` (its root stays `id`).
+    pub fn replace(&mut self, id: NodeId, fresh: Tree) -> NodeId {
+        self.blank_below(id);
+        // Appending keeps every parent before its children.
+        let base = self.nodes.len() as NodeId - 1;
+        let moved = |l: Link| l.and_then(|n| link(base + n.get()));
+        let mut nodes = fresh.nodes.into_iter();
+        let root = nodes.next().expect("a scanned tree has a root");
+        self.nodes.extend(nodes.map(|n| Node {
+            parent: if n.parent == 0 { id } else { base + n.parent },
+            first_child: moved(n.first_child),
+            next_sibling: moved(n.next_sibling),
+            ..n
+        }));
+
+        let node = &mut self.nodes[id as usize];
+        let old = std::mem::replace(&mut node.size, root.size);
+        node.first_child = moved(root.first_child);
+        node.is_dir = root.is_dir;
+        let mut cur = id;
+        while cur != self.root {
+            cur = self.nodes[cur as usize].parent;
+            let n = &mut self.nodes[cur as usize];
+            n.size = n.size.saturating_sub(old) + root.size;
+        }
+        base
+    }
+
+    /// The names leading from `folder` down to `id`, which lies inside it.
+    pub fn names_below(&self, folder: NodeId, id: NodeId) -> Vec<Box<str>> {
+        let mut names = Vec::new();
+        let mut cur = id;
+        while cur != folder {
+            names.push(self.node(cur).name.clone());
+            cur = self.node(cur).parent;
+        }
+        names.reverse();
+        names
+    }
+
+    /// Follows `names` down from `folder`. If the way ends early, returns the
+    /// last item found as the error.
+    pub fn find_below(&self, folder: NodeId, names: &[Box<str>]) -> Result<NodeId, NodeId> {
+        names.iter().try_fold(folder, |at, name| {
+            self.children(at)
+                .find(|&c| self.node(c).name == *name)
+                .ok_or(at)
+        })
+    }
+
+    /// Number of files and folders, without the slots of removed ones.
+    pub fn count(&self) -> u64 {
+        let removed = |n: &Node| n.name.is_empty();
+        1 + self.nodes[1..].iter().filter(|n| !removed(n)).count() as u64
     }
 }
 
@@ -245,6 +302,51 @@ mod tests {
         assert_eq!(&*tree.node(1).name, "");
         assert_eq!(&*tree.node(2).name, "");
         assert_eq!(tree.node(2).size, 0);
+    }
+
+    #[test]
+    fn replace_swaps_the_content_of_a_folder() {
+        let node = |name: &str, size, parent, first_child, next_sibling, is_dir| Node {
+            name: name.into(),
+            size,
+            parent,
+            first_child,
+            next_sibling,
+            is_dir,
+            name_lossy: false,
+        };
+        // root(0) -> [a(1) -> [old(2) = 100], b(3) = 25]
+        let mut tree = Tree {
+            nodes: vec![
+                node("root", 125, 0, link(1), None, true),
+                node("a", 100, 0, link(2), link(3), true),
+                node("old", 100, 1, None, None, false),
+                node("b", 25, 0, None, None, false),
+            ],
+            root: 0,
+            root_path: "/root".into(),
+        };
+        // a(0) -> [sub(1) -> [x(2) = 7], y(3) = 3]
+        let fresh = Tree {
+            nodes: vec![
+                node("a", 10, 0, link(1), None, true),
+                node("sub", 7, 0, link(2), link(3), true),
+                node("x", 7, 1, None, None, false),
+                node("y", 3, 0, None, None, false),
+            ],
+            root: 0,
+            root_path: "/root/a".into(),
+        };
+        let base = tree.replace(1, fresh);
+        assert_eq!((tree.node(0).size, tree.node(1).size), (35, 10));
+        assert_eq!(tree.children(0).collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(tree.path_of(base + 2), PathBuf::from("/root/a/sub/x"));
+        assert_eq!(tree.find_below(1, &["y".into()]), Ok(base + 3));
+        assert_eq!(tree.names_below(0, base + 2).len(), 3);
+        let gone = ["sub".into(), "z".into()];
+        assert_eq!(tree.find_below(1, &gone), Err(base + 1));
+        assert_eq!(tree.count(), 6);
+        assert!(!tree.path_is_exact(2), "a removed node has no path");
     }
 
     #[test]

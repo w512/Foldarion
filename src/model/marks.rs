@@ -46,6 +46,11 @@ impl Marks {
         self.ids.retain(|&mark| !is_inside(tree, mark, id));
     }
 
+    /// Moves the marks to new ids after a rescan, dropping those without one.
+    pub fn remap(&mut self, new_id: impl Fn(NodeId) -> Option<NodeId>) {
+        self.ids = self.ids.iter().filter_map(|&id| new_id(id)).collect();
+    }
+
     pub fn total_size(&self, tree: &Tree) -> u64 {
         self.ids.iter().map(|&id| tree.node(id).size).sum()
     }

@@ -1,6 +1,6 @@
 //! Treemap render + interaction.
 //!
-//! Draws up to two nested levels of squarified blocks, does hit-testing for
+//! Draws nested levels of squarified blocks (how many is a view option), does hit-testing for
 //! hover/selection, handles single-click (select) vs double-click (drill-down),
 //! arrow-key navigation, a right-click context menu, and a short zoom-in
 //! animation when the level changes.
@@ -15,19 +15,24 @@ use eframe::egui::text::{LayoutJob, TextWrapping};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
 };
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashSet};
 
-/// Absolute floor (in pixels) below which cells are not even stored while
-/// building the layout. The user-facing draw threshold ([`ViewOpts::min_side`])
-/// filters further at draw time and can be raised above this.
-const BUILD_FLOOR: f64 = 2.0;
 /// Minimum block dimensions for which drawing a label makes sense.
 const LABEL_MIN_W: f32 = 44.0;
 const LABEL_MIN_H: f32 = 22.0;
-/// Only nest a second level into blocks at least this big (keeps the picture
-/// legible and the layout cheap).
+/// Blocks at least this big show their content under a header strip.
 const NEST_MIN_W: f32 = 96.0;
 const NEST_MIN_H: f32 = 72.0;
+/// With all levels shown, smaller blocks down to this side are divided too,
+/// without a header.
+const PLAIN_NEST_MIN: f64 = 12.0;
+const PLAIN_NEST_PAD: f64 = 1.0;
+/// Folders are no longer divided once there are this many blocks, which keeps
+/// drawing fluent. The largest are divided first, so only small ones suffer.
+const MAX_CELLS: usize = 12_000;
+/// Value of [`ViewOpts::levels`] for "down to the files".
+pub const ALL_LEVELS: u8 = u8::MAX;
 /// Strip reserved at the top of a nested block for its own label, plus padding.
 const NEST_HEADER: f64 = 22.0;
 const NEST_PAD: f64 = 3.0;
@@ -85,6 +90,8 @@ pub struct ViewOpts {
     pub colorblind: bool,
     /// Draw the color legend above the map.
     pub show_legend: bool,
+    /// How many levels of folders are drawn inside each other.
+    pub levels: u8,
 }
 
 impl Default for ViewOpts {
@@ -96,12 +103,13 @@ impl Default for ViewOpts {
             binary: true,
             colorblind: false,
             show_legend: true,
+            levels: 2,
         }
     }
 }
 
-/// One drawn rectangle: a direct child (`depth == 0`) or grandchild (`depth == 1`)
-/// of the current node.
+/// One drawn rectangle: a child of the current node (`depth == 0`) or something
+/// inside one.
 struct Cell {
     id: NodeId,
     rect: LRect,
@@ -109,25 +117,38 @@ struct Cell {
     /// Rank of the `depth == 0` ancestor within the level, used for coloring so
     /// nested cells share their parent's hue.
     rank: usize,
-    /// Has nested cells drawn inside, so only the header strip shows.
-    container: bool,
+    content: Content,
 }
 
-impl Cell {
-    /// Whether the cell reaches the draw threshold. Drawing, hit-testing and
-    /// keyboard navigation all use this, so only visible blocks are interactive.
-    fn is_visible(&self, min_side: f32) -> bool {
-        self.rect.w as f32 >= min_side && self.rect.h as f32 >= min_side
-    }
+/// What is drawn inside a cell.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Content {
+    /// Nothing, there is room for a label.
+    Label,
+    /// Nested cells below a strip for the label.
+    CellsUnderHeader,
+    /// Nested cells only.
+    Cells,
+}
+
+/// Everything the layout depends on, except changes inside the tree.
+#[derive(Clone, Copy, PartialEq)]
+struct LayoutKey {
+    current: NodeId,
+    width: u32,
+    height: u32,
+    /// Smaller blocks are left out.
+    min_side: f32,
+    levels: u8,
 }
 
 /// Cached layout + interaction state so the (potentially large) squarify pass is
 /// not repeated on every frame. Layout is in *local* coordinates (origin `0,0`)
-/// so it survives the panel being shifted around; only the current node and the
-/// widget's pixel size invalidate it.
+/// so it survives the panel being shifted around; everything else it depends on
+/// is in the key.
 #[derive(Default)]
 pub struct TreemapCache {
-    key: Option<(NodeId, u32, u32)>,
+    key: Option<LayoutKey>,
     cells: Vec<Cell>,
     /// Node the context menu currently targets (captured on right-click).
     menu_target: Option<NodeId>,
@@ -139,9 +160,16 @@ pub struct TreemapCache {
 impl TreemapCache {
     /// Drops the cached layout after the tree changed in place
     /// (e.g. a subtree was detached), so the next frame rebuilds from fresh
-    /// data even though the level and widget size are unchanged.
+    /// data even though the level and widget size are unchanged. Also closes the
+    /// context menu, as its item may be gone.
     pub fn invalidate(&mut self) {
         self.key = None;
+        self.menu_target = None;
+    }
+
+    /// The folder on the map got a new id: do not animate it as a new level.
+    pub fn level_renamed(&mut self, id: NodeId) {
+        self.last_level = Some(id);
     }
 }
 
@@ -169,6 +197,8 @@ pub struct TreemapAction {
     pub trash: Option<NodeId>,
     /// Mark or unmark this node for a joint move to the trash.
     pub mark: Option<NodeId>,
+    /// Scan this folder again.
+    pub rescan: Option<NodeId>,
 }
 
 /// What to show and how; owned by the app and passed in each frame.
@@ -211,14 +241,15 @@ pub fn show(
         cache.anim_start = now;
     }
 
-    // Rebuild the cached cells only when the level or widget size changed.
-    let key = (
+    let key = LayoutKey {
         current,
-        rect.width().round() as u32,
-        rect.height().round() as u32,
-    );
+        width: rect.width().round() as u32,
+        height: rect.height().round() as u32,
+        min_side: opts.min_side,
+        levels: opts.levels,
+    };
     if cache.key != Some(key) {
-        cache.cells = build_cells(tree, current, rect.width() as f64, rect.height() as f64);
+        cache.cells = build_cells(tree, &key);
         cache.key = Some(key);
     }
 
@@ -228,7 +259,11 @@ pub fn show(
         painter.text(
             rect.center(),
             Align2::CENTER_CENTER,
-            "(empty)",
+            if tree.node(current).size == 0 {
+                "(empty)"
+            } else {
+                "Everything here is too small to show"
+            },
             FontId::proportional(14.0),
             Color32::GRAY,
         );
@@ -243,18 +278,15 @@ pub fn show(
         )
     };
 
-    let min_side = opts.min_side.max(BUILD_FLOOR as f32);
-
     // Hit-test in reverse so the deepest (topmost-drawn) cell under the cursor
-    // wins over the parent it sits inside. Cells below the draw threshold are
-    // invisible, so they must not react to the mouse either.
+    // wins over the parent it sits inside.
     let hover_pos = response.hover_pos();
     let hovered = hover_pos.and_then(|p| {
         cache
             .cells
             .iter()
             .rev()
-            .find(|c| c.is_visible(min_side) && to_screen(&c.rect).contains(p))
+            .find(|c| to_screen(&c.rect).contains(p))
             .map(|c| c.id)
     });
 
@@ -274,15 +306,14 @@ pub fn show(
     };
 
     for cell in &cache.cells {
-        if !cell.is_visible(min_side) {
-            continue;
-        }
         let r = anim(to_screen(&cell.rect));
         let node = tree.node(cell.id);
         let mut fill = cell_color(opts.scheme, node, cell.rank, opts.colorblind);
-        if cell.container {
-            // A darker backdrop makes the nested cells stand out inside it.
-            fill = mix(fill, Color32::BLACK, 0.4);
+        if cell.content != Content::Label {
+            // A darker backdrop makes the nested cells stand out inside it; two
+            // shades take turns so that nested backdrops differ as well.
+            let shade = if cell.depth % 2 == 0 { 0.4 } else { 0.55 };
+            fill = mix(fill, Color32::BLACK, shade);
         }
         let dimmed = view.filter.is_some_and(|f| f.bytes_in(cell.id) == 0);
         if dimmed {
@@ -323,8 +354,10 @@ pub fn show(
             );
         }
 
-        if r.width() >= LABEL_MIN_W && r.height() >= LABEL_MIN_H {
-            draw_label(&painter, inner, node, cell.container, text, opts, tree);
+        let labeled = r.width() >= LABEL_MIN_W && r.height() >= LABEL_MIN_H;
+        if labeled && cell.content != Content::Cells {
+            let container = cell.content == Content::CellsUnderHeader;
+            draw_label(&painter, inner, node, container, text, opts, tree);
         }
     }
 
@@ -350,7 +383,7 @@ pub fn show(
 
     handle_pointer(&response, tree, hovered, view, &mut action, cache);
     if view.keyboard {
-        handle_keyboard(ui, tree, view, min_side, cache, &mut action);
+        handle_keyboard(ui, tree, view, cache, &mut action);
     }
     hover_tooltip(&response, tree, hovered, view);
 
@@ -398,6 +431,7 @@ fn handle_pointer(
         let asked = item_menu(ui, tree, id, view.marks, view.opts.binary);
         action.mark = action.mark.or(asked.mark);
         action.trash = action.trash.or(asked.trash);
+        action.rescan = asked.rescan;
     });
 }
 
@@ -406,6 +440,7 @@ fn handle_pointer(
 pub struct MenuAction {
     pub mark: Option<NodeId>,
     pub trash: Option<NodeId>,
+    pub rescan: Option<NodeId>,
 }
 
 /// Content of the context menu of a file or folder.
@@ -447,9 +482,22 @@ pub fn item_menu(
         ui.ctx().copy_text(path.display().to_string());
         ui.close();
     }
-    // The scanned folder itself is not up for deletion.
+    // The scanned folder itself is not up for deletion, and the toolbar has a
+    // button to scan it again.
     if id == tree.root() {
         return action;
+    }
+    if tree.node(id).is_dir
+        && ui
+            .add_enabled(
+                path_exact,
+                egui::Button::new(format!("{} Rescan this folder", icons::REFRESH)),
+            )
+            .on_disabled_hover_text(LOSSY_NOTE)
+            .clicked()
+    {
+        action.rescan = Some(id);
+        ui.close();
     }
     ui.separator();
     let mark_label = if marks.covers(tree, id) {
@@ -486,7 +534,6 @@ fn handle_keyboard(
     ui: &egui::Ui,
     tree: &Tree,
     view: &MapView,
-    min_side: f32,
     cache: &TreemapCache,
     action: &mut TreemapAction,
 ) {
@@ -514,7 +561,7 @@ fn handle_keyboard(
         let tops: Vec<(NodeId, Pos2)> = cache
             .cells
             .iter()
-            .filter(|c| c.depth == 0 && c.is_visible(min_side))
+            .filter(|c| c.depth == 0)
             .map(|c| (c.id, local_center(&c.rect)))
             .collect();
         if !tops.is_empty() {
@@ -617,51 +664,76 @@ fn hover_tooltip(response: &egui::Response, tree: &Tree, hovered: Option<NodeId>
     });
 }
 
-/// Builds the (cached) list of cells for the current level, nesting one extra
-/// level into blocks that are large enough.
-fn build_cells(tree: &Tree, current: NodeId, w: f64, h: f64) -> Vec<Cell> {
-    let mut cells = Vec::new();
-    let top = layout_children(
-        tree,
-        current,
-        LRect {
-            x: 0.0,
-            y: 0.0,
-            w,
-            h,
-        },
-    );
-    for (rank, (id, r)) in top.into_iter().enumerate() {
-        cells.push(Cell {
+/// Builds the (cached) list of cells: parents before what is inside them, and
+/// only those that reach the draw threshold, so that nothing invisible reacts
+/// to the mouse or keyboard.
+fn build_cells(tree: &Tree, key: &LayoutKey) -> Vec<Cell> {
+    let min_side = key.min_side as f64;
+    let fits = |r: &LRect| r.w >= min_side && r.h >= min_side;
+    let area = LRect {
+        x: 0.0,
+        y: 0.0,
+        w: key.width as f64,
+        h: key.height as f64,
+    };
+    let mut cells: Vec<Cell> = layout_children(tree, key.current, area)
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (_, rect))| fits(rect))
+        .map(|(rank, (id, rect))| Cell {
             id,
-            rect: r,
+            rect,
             depth: 0,
             rank,
-            container: false,
-        });
-        let parent = cells.len() - 1;
+            content: Content::Label,
+        })
+        .collect();
 
-        let big_enough = r.w >= NEST_MIN_W as f64 && r.h >= NEST_MIN_H as f64;
-        if tree.node(id).is_dir && big_enough {
-            let content = LRect {
-                x: r.x + NEST_PAD,
-                y: r.y + NEST_HEADER,
-                w: r.w - 2.0 * NEST_PAD,
-                h: r.h - NEST_HEADER - NEST_PAD,
-            };
-            if content.w > 0.0 && content.h > 0.0 {
-                for (cid, cr) in layout_children(tree, id, content) {
-                    if cr.w >= BUILD_FLOOR && cr.h >= BUILD_FLOOR {
-                        cells.push(Cell {
-                            id: cid,
-                            rect: cr,
-                            depth: 1,
-                            rank,
-                            container: false,
-                        });
-                        cells[parent].container = true;
-                    }
-                }
+    // Folders still to be divided, largest block first.
+    let by_area = |i: usize, r: &LRect| ((r.w * r.h) as u64, Reverse(i));
+    let mut queue: BinaryHeap<(u64, Reverse<usize>)> = cells
+        .iter()
+        .enumerate()
+        .map(|(i, cell)| by_area(i, &cell.rect))
+        .collect();
+    while let Some((_, Reverse(i))) = queue.pop() {
+        if cells.len() >= MAX_CELLS {
+            break;
+        }
+        let Cell {
+            id,
+            rect: r,
+            depth,
+            rank,
+            ..
+        } = cells[i];
+        if !tree.node(id).is_dir || depth.saturating_add(1) >= key.levels {
+            continue;
+        }
+        let (content, pad, top) = if r.w >= NEST_MIN_W as f64 && r.h >= NEST_MIN_H as f64 {
+            (Content::CellsUnderHeader, NEST_PAD, NEST_HEADER)
+        } else if key.levels == ALL_LEVELS && r.w.min(r.h) >= PLAIN_NEST_MIN {
+            (Content::Cells, PLAIN_NEST_PAD, PLAIN_NEST_PAD)
+        } else {
+            continue;
+        };
+        let inside = LRect {
+            x: r.x + pad,
+            y: r.y + top,
+            w: r.w - 2.0 * pad,
+            h: r.h - top - pad,
+        };
+        for (id, rect) in layout_children(tree, id, inside) {
+            if fits(&rect) {
+                queue.push(by_area(cells.len(), &rect));
+                cells.push(Cell {
+                    id,
+                    rect,
+                    depth: depth + 1,
+                    rank,
+                    content: Content::Label,
+                });
+                cells[i].content = content;
             }
         }
     }
@@ -1021,6 +1093,82 @@ fn hsv_to_color(h: f32, s: f32, v: f32) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{aggregate_sizes, link};
+
+    /// A chain of `depth` folders, the last one with `files` files of 1 byte.
+    fn chain(depth: u32, files: u32) -> Tree {
+        let node = |parent, is_dir: bool| Node {
+            name: "n".into(),
+            size: u64::from(!is_dir),
+            parent,
+            first_child: None,
+            next_sibling: None,
+            is_dir,
+            name_lossy: false,
+        };
+        let mut nodes = vec![node(0, true)];
+        for id in 1..=depth {
+            nodes[id as usize - 1].first_child = link(id);
+            nodes.push(node(id - 1, true));
+        }
+        for i in 1..=files {
+            let id = nodes.len() as NodeId;
+            let mut file = node(depth, false);
+            file.next_sibling = if i == 1 { None } else { link(id - 1) };
+            nodes.push(file);
+            nodes[depth as usize].first_child = link(id);
+        }
+        let mut tree = Tree {
+            nodes,
+            root: 0,
+            root_path: "/r".into(),
+        };
+        aggregate_sizes(&mut tree);
+        tree
+    }
+
+    #[test]
+    fn draws_as_many_levels_as_asked() {
+        let tree = chain(5, 3);
+        let depths = |levels| {
+            let key = LayoutKey {
+                current: 0,
+                width: 800,
+                height: 600,
+                min_side: 3.0,
+                levels,
+            };
+            let cells = build_cells(&tree, &key);
+            for cell in &cells {
+                assert!(cell.rect.x >= 0.0 && cell.rect.x + cell.rect.w <= 800.0);
+            }
+            cells.iter().map(|c| c.depth).max().unwrap() + 1
+        };
+        assert_eq!(depths(2), 2);
+        assert_eq!(depths(4), 4);
+        assert_eq!(depths(ALL_LEVELS), 6, "five folders and the files");
+    }
+
+    #[test]
+    fn small_blocks_are_divided_only_with_all_levels() {
+        let tree = chain(2, 4);
+        let cells = |levels| {
+            build_cells(
+                &tree,
+                &LayoutKey {
+                    current: 0,
+                    width: 40,
+                    height: 40,
+                    min_side: 3.0,
+                    levels,
+                },
+            )
+        };
+        assert_eq!(cells(4).len(), 1);
+        let all = cells(ALL_LEVELS);
+        assert_eq!(all.len(), 6);
+        assert!(all[0].content == Content::Cells && all[5].content == Content::Label);
+    }
 
     #[test]
     fn nearest_in_direction_picks_the_aligned_neighbor() {

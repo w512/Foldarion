@@ -8,7 +8,7 @@ use crate::ui::treemap::{ColorScheme, ViewOpts, display_name, item_menu};
 use crate::ui::{icons, style};
 use crate::util::format_bytes;
 use eframe::egui::text::{LayoutJob, TextWrapping};
-use eframe::egui::{self, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
+use eframe::egui::{self, Color32, FontId, Key, Pos2, Rect, Sense, Stroke, Vec2};
 use std::collections::HashSet;
 
 const ROW_H: f32 = 22.0;
@@ -31,6 +31,9 @@ pub struct Outline {
     dirty: bool,
     /// The open folder and selection the list was last synchronized with.
     shown: (NodeId, Option<NodeId>),
+    /// Whether the arrow keys move here rather than on the map: a click in
+    /// either of them decides.
+    pub active: bool,
 }
 
 /// What the list needs to know about the map.
@@ -41,6 +44,8 @@ pub struct OutlineView<'a> {
     pub marks: &'a Marks,
     /// Entries with nothing of this category inside are dimmed.
     pub filter: Option<&'a CategoryFilter>,
+    /// Whether keys may be used (not while a dialog is open).
+    pub keyboard: bool,
 }
 
 /// What the user asked for in the list this frame.
@@ -50,6 +55,7 @@ pub struct OutlineAction {
     pub open: Option<NodeId>,
     pub mark: Option<NodeId>,
     pub trash: Option<NodeId>,
+    pub rescan: Option<NodeId>,
 }
 
 impl Outline {
@@ -60,12 +66,29 @@ impl Outline {
             rows: Vec::new(),
             dirty: true,
             shown: (tree.root(), None),
+            active: false,
         }
     }
 
     /// Must be called after the tree was changed in place.
     pub fn invalidate(&mut self) {
         self.dirty = true;
+    }
+
+    /// Moves everything to new ids after a rescan of a folder.
+    pub fn remap(&mut self, new_id: impl Fn(NodeId) -> Option<NodeId>) {
+        self.expanded = self.expanded.iter().filter_map(|&id| new_id(id)).collect();
+        self.dirty = true;
+    }
+
+    /// The unfolded folders.
+    pub fn expanded(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.expanded.iter().copied()
+    }
+
+    /// Takes the map's state as known, so that the list does not follow it.
+    pub fn synchronized(&mut self, current: NodeId, selected: Option<NodeId>) {
+        self.shown = (current, selected);
     }
 
     fn toggle(&mut self, id: NodeId) {
@@ -91,6 +114,55 @@ impl Outline {
             self.dirty |= self.expanded.insert(cur);
         }
         Some(target)
+    }
+
+    /// Keys, as in a file manager: up and down go through the rows, right and
+    /// left unfold and fold or step in and out, Enter does either, Space marks.
+    /// Returns the row to scroll to.
+    fn handle_keys(
+        &mut self,
+        ui: &egui::Ui,
+        tree: &Tree,
+        view: &OutlineView,
+        action: &mut OutlineAction,
+    ) -> Option<NodeId> {
+        // The item may be folded away: start from the folder that hides it.
+        let mut at = view.selected.unwrap_or(view.current);
+        let i = loop {
+            match self.rows.iter().position(|row| row.id == at) {
+                Some(i) => break i,
+                None if at == tree.root() => return None,
+                None => at = tree.node(at).parent,
+            }
+        };
+        let foldable = tree.node(at).first_child.is_some();
+        let open = foldable && self.expanded.contains(&at);
+        let pressed = |key| ui.input(|input| input.key_pressed(key));
+
+        let mut go = None;
+        if pressed(Key::ArrowDown) {
+            go = self.rows.get(i + 1).map(|row| row.id);
+        } else if pressed(Key::ArrowUp) {
+            go = i.checked_sub(1).map(|i| self.rows[i].id);
+        } else if pressed(Key::ArrowRight) {
+            if open {
+                go = self.rows.get(i + 1).map(|row| row.id);
+            } else if foldable {
+                self.toggle(at);
+            }
+        } else if pressed(Key::ArrowLeft) {
+            if open {
+                self.toggle(at);
+            } else if at != tree.root() {
+                go = Some(tree.node(at).parent);
+            }
+        } else if pressed(Key::Enter) && foldable {
+            self.toggle(at);
+        } else if pressed(Key::Space) {
+            action.mark = Some(at);
+        }
+        action.open = go;
+        go
     }
 
     fn rebuild(&mut self, tree: &Tree) {
@@ -129,8 +201,12 @@ pub fn show(
     outline: &mut Outline,
 ) -> OutlineAction {
     let mut action = OutlineAction::default();
-    let target = outline.follow(tree, view.current, view.selected);
+    let mut target = outline.follow(tree, view.current, view.selected);
     outline.rebuild(tree);
+    if outline.active && view.keyboard && !ui.ctx().egui_wants_keyboard_input() {
+        target = outline.handle_keys(ui, tree, view, &mut action).or(target);
+        outline.rebuild(tree);
+    }
 
     let mut toggled = None;
     egui::ScrollArea::vertical()
@@ -154,8 +230,11 @@ pub fn show(
             let last = ((viewport.max.y / ROW_H).ceil() as usize).min(outline.rows.len());
             for i in first..last {
                 let row = &outline.rows[i];
-                let open = outline.expanded.contains(&row.id);
-                if row_ui(ui, tree, view, row, row_rect(i), open, &mut action) {
+                let state = RowState {
+                    open: outline.expanded.contains(&row.id),
+                    active: outline.active,
+                };
+                if row_ui(ui, tree, view, row, row_rect(i), state, &mut action) {
                     toggled = Some(row.id);
                 }
             }
@@ -177,6 +256,14 @@ pub fn show(
     action
 }
 
+#[derive(Clone, Copy)]
+struct RowState {
+    /// Unfolded.
+    open: bool,
+    /// The arrow keys move in the list.
+    active: bool,
+}
+
 /// Draws one row; returns whether it is to be folded or unfolded.
 fn row_ui(
     ui: &egui::Ui,
@@ -184,7 +271,7 @@ fn row_ui(
     view: &OutlineView,
     row: &Row,
     rect: Rect,
-    open: bool,
+    state: RowState,
     action: &mut OutlineAction,
 ) -> bool {
     let id = row.id;
@@ -227,12 +314,14 @@ fn row_ui(
         let asked = item_menu(ui, tree, id, view.marks, binary);
         action.mark = action.mark.or(asked.mark);
         action.trash = action.trash.or(asked.trash);
+        action.rescan = action.rescan.or(asked.rescan);
     });
 
     let visuals = ui.visuals();
     let painter = ui.painter();
     if selected {
-        painter.rect_filled(rect, 4.0, style::ACCENT.gamma_multiply(0.3));
+        let strength = if state.active { 0.5 } else { 0.25 };
+        painter.rect_filled(rect, 4.0, style::ACCENT.gamma_multiply(strength));
     } else if response.hovered() || response.has_focus() {
         painter.rect_filled(rect, 4.0, visuals.text_color().gamma_multiply(0.09));
     }
@@ -249,7 +338,7 @@ fn row_ui(
 
     if foldable {
         let c = arrow.center();
-        let points = if open {
+        let points = if state.open {
             [(-4.0, -2.0), (0.0, 2.0), (4.0, -2.0)]
         } else {
             [(-2.0, -4.0), (2.0, 0.0), (-2.0, 4.0)]

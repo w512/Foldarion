@@ -2,16 +2,16 @@
 
 use crate::actions::TrashOutcome;
 use crate::model::{Marks, Node, NodeId, Tree, is_inside};
-use crate::scan::{ScanHandle, ScanUpdate, spawn_scan};
+use crate::scan::{ScanHandle, ScanUpdate, spawn_partial_scan, spawn_scan};
 use crate::ui::category::{self, Category, CategoryFilter};
 use crate::ui::outline::{self, Outline, OutlineView};
-use crate::ui::treemap::{ColorScheme, MapView, SelectAction, ViewOpts};
+use crate::ui::treemap::{ALL_LEVELS, ColorScheme, MapView, SelectAction, ViewOpts};
 use crate::ui::{breadcrumbs, icons, style, treemap};
 use crate::util::{contains_ignore_case, format_bytes, format_count, truncate_middle};
 use crate::volumes::{self, VolumeMonitor};
 use crossbeam_channel::TryRecvError;
 use eframe::egui::{self, Color32};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -26,9 +26,17 @@ const SHOW_TREE_KEY: &str = "show_tree";
 const SHOW_PERCENT_KEY: &str = "show_percent";
 const SHOW_LEGEND_KEY: &str = "show_legend";
 const MIN_SIDE_KEY: &str = "min_side";
+const LEVELS_KEY: &str = "map_levels";
 const ONE_VOLUME_KEY: &str = "one_volume";
 /// Allowed values of the "Min block px" slider.
 const MIN_SIDE_RANGE: std::ops::RangeInclusive<f32> = 2.0..=24.0;
+/// Choices for the number of levels on the map.
+const LEVELS: [(u8, &str); 4] = [
+    (2, "2 levels"),
+    (3, "3 levels"),
+    (4, "4 levels"),
+    (ALL_LEVELS, "All levels"),
+];
 /// Smallest width of the folder tree.
 const MIN_TREE_WIDTH: f32 = 170.0;
 /// How many of the largest files the side panel lists.
@@ -154,10 +162,16 @@ enum AppState {
     Loaded {
         tree: Tree,
         current: NodeId,
-        /// Entries skipped during the scan due to access errors (`0` if none).
-        skipped: u64,
+        /// Number of files and folders.
+        entries: u64,
+        /// Where entries could not be read, see [`ScanUpdate::Done`].
+        skipped: Vec<NodeId>,
         /// Other volumes left out of the scan (their mount points).
         excluded: Vec<PathBuf>,
+        /// Whether the scan left out other volumes.
+        one_volume: bool,
+        /// Folders being scanned again, while the map stays in use.
+        rescans: Vec<Rescan>,
         /// Block selected by click/keyboard, shown in the details panel.
         selected: Option<NodeId>,
         /// The largest files in the tree (side panel), computed once at load.
@@ -171,6 +185,23 @@ enum AppState {
         /// The folder tree: what is unfolded in it.
         outline: Outline,
     },
+}
+
+/// A folder of the loaded tree that is being scanned again.
+struct Rescan {
+    id: NodeId,
+    handle: ScanHandle,
+    files: u64,
+}
+
+impl Rescan {
+    fn new(tree: &Tree, id: NodeId, one_volume: bool) -> Self {
+        Self {
+            id,
+            handle: spawn_partial_scan(tree.path_of(id), &tree.root_path, one_volume),
+            files: 0,
+        }
+    }
 }
 
 /// A category picked in the legend, with everything derived from it.
@@ -214,6 +245,10 @@ struct FrameActions {
     reveal: Option<NodeId>,
     /// Stop the running scan.
     cancel_scan: bool,
+    /// Scan this folder again and keep the rest.
+    rescan: Option<NodeId>,
+    /// Stop scanning single folders again.
+    cancel_rescans: bool,
     /// Hide the error in the status bar.
     dismiss_error: bool,
 }
@@ -256,6 +291,11 @@ impl FoldarionApp {
             && MIN_SIDE_RANGE.contains(&px)
         {
             self.opts.min_side = px;
+        }
+        if let Some(levels) = get(LEVELS_KEY).and_then(|s| s.parse::<u8>().ok())
+            && LEVELS.iter().any(|&(n, _)| n == levels)
+        {
+            self.opts.levels = levels;
         }
         flag(COLORBLIND_KEY, &mut self.opts.colorblind);
         flag(SHOW_PERCENT_KEY, &mut self.opts.show_percent);
@@ -347,12 +387,16 @@ impl FoldarionApp {
                     let root = tree.root();
                     let top = largest_files(&tree, TOP_FILES, |_| true);
                     let categories = category::totals(&tree);
+                    let entries = tree.count();
                     let outline = Outline::new(&tree);
                     next = Some(AppState::Loaded {
                         tree,
                         current: root,
+                        entries,
                         skipped,
                         excluded,
+                        one_volume: handle.one_volume,
+                        rescans: Vec::new(),
                         selected: None,
                         top,
                         categories,
@@ -363,6 +407,11 @@ impl FoldarionApp {
                     break;
                 }
                 ScanUpdate::Cancelled => {
+                    abandoned = true;
+                    break;
+                }
+                ScanUpdate::Missing => {
+                    self.last_error = Some("The folder does not exist any more".into());
                     abandoned = true;
                     break;
                 }
@@ -386,6 +435,114 @@ impl FoldarionApp {
             // pushed every few thousand files anyway.
             None => ctx.request_repaint_after(std::time::Duration::from_millis(100)),
         }
+    }
+
+    /// Polls the folders being scanned again and puts finished ones in place.
+    fn poll_rescans(&mut self, ctx: &egui::Context) {
+        loop {
+            let AppState::Loaded { rescans, .. } = &mut self.state else {
+                return;
+            };
+            // Finished ones one at a time: a folder may contain another one.
+            let finished = rescans.iter_mut().enumerate().find_map(|(i, rescan)| {
+                loop {
+                    match rescan.handle.rx.try_recv() {
+                        Ok(ScanUpdate::Progress { files, .. }) => rescan.files = files,
+                        Ok(update) => return Some((i, update)),
+                        Err(TryRecvError::Empty) => return None,
+                        Err(TryRecvError::Disconnected) => {
+                            let error = "The scan stopped unexpectedly".into();
+                            return Some((i, ScanUpdate::Failed(error)));
+                        }
+                    }
+                }
+            });
+            let Some((i, update)) = finished else {
+                if !rescans.is_empty() {
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                }
+                return;
+            };
+            let id = rescans.remove(i).id;
+            match update {
+                ScanUpdate::Done {
+                    tree,
+                    skipped,
+                    excluded,
+                } => self.replace_folder(id, tree, &skipped, excluded),
+                ScanUpdate::Missing => self.remove_nodes(&[id]),
+                ScanUpdate::Failed(e) => self.last_error = Some(e),
+                ScanUpdate::Cancelled | ScanUpdate::Progress { .. } => {}
+            }
+        }
+    }
+
+    /// Puts a new scan of folder `id` in place of its old content. What was
+    /// open, selected, marked or unfolded in there is found again by name.
+    fn replace_folder(
+        &mut self,
+        id: NodeId,
+        fresh: Tree,
+        new_skipped: &[NodeId],
+        new_excluded: Vec<PathBuf>,
+    ) {
+        let AppState::Loaded {
+            tree,
+            current,
+            skipped,
+            excluded,
+            rescans,
+            selected,
+            marks,
+            outline,
+            ..
+        } = &mut self.state
+        else {
+            return;
+        };
+        let path = tree.path_of(id);
+        // Rescans of folders in it are covered by this one.
+        rescans.retain(|r| !is_inside(tree, r.id, id));
+        skipped.retain(|&s| !is_inside(tree, s, id));
+        excluded.retain(|e| !e.starts_with(&path));
+        excluded.extend(new_excluded);
+
+        let mut in_use: Vec<NodeId> = outline.expanded().collect();
+        in_use.extend(marks.ids());
+        in_use.extend(*selected);
+        in_use.push(*current);
+        in_use.retain(|&n| n != id && is_inside(tree, n, id));
+        let names: Vec<_> = in_use
+            .into_iter()
+            .map(|n| (n, tree.names_below(id, n)))
+            .collect();
+
+        let base = tree.replace(id, fresh);
+        skipped.extend(
+            new_skipped
+                .iter()
+                .map(|&s| if s == 0 { id } else { base + s }),
+        );
+
+        let found: HashMap<NodeId, Result<NodeId, NodeId>> = names
+            .into_iter()
+            .map(|(old, names)| (old, tree.find_below(id, &names)))
+            .collect();
+        // Ids that are not in the map lie outside the folder and stay.
+        let new_id = |old: NodeId| found.get(&old).map_or(Some(old), |new| new.ok());
+        outline.remap(new_id);
+        marks.remap(new_id);
+        *selected = selected.and_then(new_id);
+        // If the open folder is gone, show the nearest one that is not.
+        if let Some(&(Ok(new) | Err(new))) = found.get(current) {
+            *current = new;
+        }
+        if !tree.node(*current).is_dir {
+            *current = tree.node(*current).parent;
+        }
+        outline.synchronized(*current, *selected);
+        self.treemap_cache.level_renamed(*current);
+        self.refresh_derived();
     }
 
     /// Picks up new volume data and, while a tree is shown, keeps its free/used
@@ -498,6 +655,11 @@ impl FoldarionApp {
                 ui.radio_value(&mut opts.binary, true, "Binary (GiB)");
                 ui.radio_value(&mut opts.binary, false, "Decimal (GB)");
                 ui.separator();
+                ui.weak("Levels on the map");
+                for (levels, label) in LEVELS {
+                    ui.radio_value(&mut opts.levels, levels, label);
+                }
+                ui.separator();
                 ui.checkbox(&mut opts.show_percent, "Show % in labels");
                 ui.checkbox(&mut self.show_tree, "Folder tree");
                 ui.checkbox(show_top, "Largest-files panel");
@@ -595,8 +757,27 @@ impl FoldarionApp {
             AppState::Scanning { .. } => {
                 ui.weak("Scanning — press Esc to cancel");
             }
+            // Instead of the totals: they are about to change, and a small
+            // window has no room for both.
+            AppState::Loaded { tree, rescans, .. } if !rescans.is_empty() => {
+                let files: u64 = rescans.iter().map(|r| r.files).sum();
+                let what = match rescans.as_slice() {
+                    [one] => format!("\"{}\"", truncate_middle(&tree.node(one.id).name, 24)),
+                    many => format!("{} folders", many.len()),
+                };
+                ui.add(egui::Spinner::new().size(14.0));
+                ui.label(format!("Rescanning {what}: {} files", format_count(files)));
+                if ui
+                    .small_button(icons::CLEAR)
+                    .on_hover_text("Stop and keep the old numbers")
+                    .clicked()
+                {
+                    act.cancel_rescans = true;
+                }
+            }
             AppState::Loaded {
                 tree,
+                entries,
                 skipped,
                 excluded,
                 ..
@@ -605,7 +786,7 @@ impl FoldarionApp {
                 ui.label(format!(
                     "Total: {} in {} entries",
                     format_bytes(tree.node(tree.root()).size, binary),
-                    format_count(tree.len() as u64)
+                    format_count(*entries)
                 ));
                 if !excluded.is_empty() {
                     let n = excluded.len();
@@ -621,10 +802,11 @@ impl FoldarionApp {
                             ui.weak("Change this in the Disk… menu.");
                         });
                 }
-                if *skipped > 0 {
+                if !skipped.is_empty() {
+                    let n = format_count(skipped.len() as u64);
                     ui.colored_label(
                         ui.visuals().warn_fg_color,
-                        format!("{} {} skipped", icons::WARNING, format_count(*skipped)),
+                        format!("{} {n} skipped", icons::WARNING),
                     )
                     .on_hover_text(
                         "Some entries could not be read (no access); their \
@@ -669,7 +851,13 @@ impl FoldarionApp {
     }
 
     /// Left side panel: the folder tree.
-    fn outline_ui(&mut self, ui: &mut egui::Ui, act: &mut FrameActions, opts: ViewOpts) {
+    fn outline_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        act: &mut FrameActions,
+        opts: ViewOpts,
+        keyboard: bool,
+    ) {
         let AppState::Loaded {
             tree,
             current,
@@ -688,7 +876,7 @@ impl FoldarionApp {
         let frame = style::bar_frame(ui);
         // Leave most of a small window to the map.
         let max = (ui.available_width() * 0.4).max(MIN_TREE_WIDTH);
-        egui::Panel::left("tree")
+        let panel = egui::Panel::left("tree")
             .frame(frame)
             .default_size(270.0)
             .resizable(true)
@@ -702,6 +890,7 @@ impl FoldarionApp {
                     opts,
                     marks,
                     filter: filter.as_ref().map(|f| &f.map),
+                    keyboard,
                 };
                 let action = outline::show(ui, tree, &view, outline);
                 match action.open {
@@ -710,7 +899,16 @@ impl FoldarionApp {
                 }
                 act.mark = action.mark;
                 act.trash = action.trash;
+                act.rescan = action.rescan;
             });
+        // The arrow keys go where the last click was.
+        ui.input(|i| {
+            if i.pointer.any_pressed()
+                && let Some(pos) = i.pointer.interact_pos()
+            {
+                outline.active = panel.response.rect.contains(pos);
+            }
+        });
     }
 
     /// Right side panel: largest files, or search results when searching.
@@ -866,6 +1064,7 @@ impl FoldarionApp {
                 categories,
                 filter,
                 marks,
+                outline,
                 ..
             } => {
                 let filter = filter.as_ref().map(|f| &f.map);
@@ -880,12 +1079,13 @@ impl FoldarionApp {
                     matches: &matches,
                     marks,
                     filter,
-                    keyboard,
+                    keyboard: keyboard && !(self.show_tree && outline.active),
                 };
                 let action = treemap::show(ui, tree, &view, treemap_cache);
                 act.drill = act.drill.or(action.drill_into);
                 act.select = action.select;
                 act.trash = act.trash.or(action.trash);
+                act.rescan = act.rescan.or(action.rescan);
                 act.mark = act.mark.or(action.mark);
             }
             AppState::Scanning {
@@ -1003,9 +1203,19 @@ impl FoldarionApp {
             tree,
             marks,
             filter,
+            rescans,
+            one_volume,
             ..
         } = &mut self.state
         {
+            if act.cancel_rescans {
+                rescans.clear();
+            }
+            if let Some(id) = act.rescan
+                && !rescans.iter().any(|r| r.id == id)
+            {
+                rescans.push(Rescan::new(tree, id, *one_volume));
+            }
             if let Some(category) = act.toggle_category {
                 *filter = match filter {
                     Some(f) if f.map.category == category => None,
@@ -1054,19 +1264,16 @@ impl FoldarionApp {
         }
     }
 
-    /// Patches the state after `ids` were moved to the trash: detaches the
-    /// subtrees, refreshes the derived data, and drops caches that refer to the
-    /// pre-detach tree.
+    /// Takes `ids`, which no longer exist on disk, out of the tree.
     fn remove_nodes(&mut self, ids: &[NodeId]) {
         let AppState::Loaded {
             tree,
             current,
+            skipped,
+            rescans,
+            one_volume,
             selected,
-            top,
-            categories,
-            filter,
             marks,
-            outline,
             ..
         } = &mut self.state
         else {
@@ -1081,20 +1288,48 @@ impl FoldarionApp {
                 *current = tree.node(id).parent;
             }
             marks.forget(tree, id);
+            skipped.retain(|&s| !is_inside(tree, s, id));
+            rescans.retain(|r| !is_inside(tree, r.id, id));
             tree.detach(id);
         }
-        outline.invalidate();
+        // A running rescan around them may have counted them already.
+        for rescan in rescans {
+            if ids.iter().any(|&id| is_inside(tree, id, rescan.id)) {
+                *rescan = Rescan::new(tree, rescan.id, *one_volume);
+            }
+        }
         *selected = None;
+        self.refresh_derived();
+    }
+
+    /// Recomputes everything derived from the tree after it changed in place,
+    /// and drops caches that refer to the old one.
+    fn refresh_derived(&mut self) {
+        let AppState::Loaded {
+            tree,
+            entries,
+            top,
+            categories,
+            filter,
+            outline,
+            ..
+        } = &mut self.state
+        else {
+            return;
+        };
+        *entries = tree.count();
         *top = largest_files(tree, TOP_FILES, |_| true);
         *categories = category::totals(tree);
         *filter = filter
             .as_ref()
             .map(|f| ActiveFilter::new(tree, f.map.category));
+        outline.invalidate();
         // Re-read the free/used numbers without waiting for the usual interval.
         self.volumes.invalidate();
-        // Cached layout and search results refer to the pre-detach tree.
         self.treemap_cache.invalidate();
         self.search_for.clear();
+        // Not recomputed before the next frame, and ids may be gone.
+        self.search_results.clear();
     }
 }
 
@@ -1116,6 +1351,7 @@ impl eframe::App for FoldarionApp {
             }
             .to_string(),
         );
+        storage.set_string(LEVELS_KEY, self.opts.levels.to_string());
         storage.set_string(MIN_SIDE_KEY, self.opts.min_side.to_string());
         for (key, on) in [
             (COLORBLIND_KEY, self.opts.colorblind),
@@ -1133,6 +1369,7 @@ impl eframe::App for FoldarionApp {
     /// was requested) — poll the scanner channel here, without drawing.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_scan(ctx);
+        self.poll_rescans(ctx);
         self.update_volumes(ctx);
     }
 
@@ -1152,10 +1389,11 @@ impl eframe::App for FoldarionApp {
         // the treemap (also guarded there).
         let help_open = self.show_help;
         let typing = help_open || ui.ctx().egui_wants_keyboard_input();
-        let (mut go_up, mut esc) = (false, false);
+        let (mut go_up, mut esc, mut switch) = (false, false, false);
         ui.input(|i| {
             go_up = !typing && i.key_pressed(egui::Key::Backspace);
             esc = !typing && i.key_pressed(egui::Key::Escape);
+            switch = !typing && i.modifiers.is_none() && i.key_pressed(egui::Key::T);
         });
         let (help_key, find_key) = ui.input_mut(|i| {
             // As text, so it works wherever "?" is on the keyboard layout.
@@ -1215,7 +1453,12 @@ impl eframe::App for FoldarionApp {
             .show_inside(ui, |ui| self.status_ui(ui, &mut act, opts.binary));
         self.details_ui(ui, opts.binary);
         self.marks_ui(ui, &mut act, opts.binary);
-        self.outline_ui(ui, &mut act, opts);
+        if switch && let AppState::Loaded { outline, .. } = &mut self.state {
+            // Going to the tree also brings it up.
+            outline.active = !(outline.active && self.show_tree);
+            self.show_tree |= outline.active;
+        }
+        self.outline_ui(ui, &mut act, opts, !help_open);
         self.side_panel_ui(ui, &mut act, opts.binary, show_top, &search);
         self.central_ui(ui, &mut act, opts, &search, !help_open);
         drop_overlay(ui);
@@ -1334,7 +1577,8 @@ fn help_ui(ctx: &egui::Context) -> bool {
                     ("Double-click, Enter", "Open a folder"),
                     ("Backspace", "Go up one level"),
                     ("Arrow keys", "Move the selection"),
-                    ("Right-click", "Reveal, copy path, move to trash"),
+                    ("T", "Use the arrow keys in the folder tree or on the map"),
+                    ("Right-click", "Reveal, copy path, rescan, move to trash"),
                     (&format!("{command}+click, Space"), "Mark for deletion"),
                     ("Click in the legend", "Highlight a file type"),
                     (&format!("{command}+F"), "Search by name"),
@@ -1626,7 +1870,7 @@ mod tests {
         std::fs::write(small.path().join("only"), b"abc").unwrap();
         // Used to panic: cached cells held ids of the previous, larger tree.
         h.scan(small.path());
-        assert_eq!(h.loaded_state().0.len(), 2);
+        assert_eq!(h.loaded_state().0.nodes.len(), 2);
     }
 
     #[test]
@@ -1657,7 +1901,7 @@ mod tests {
         let dir = sample_dir();
         let mut h = Harness::loaded(dir.path());
         let (tree, root, _) = h.loaded_state();
-        let entries = tree.len();
+        let entries = tree.nodes.len();
         let sub = tree.children(root).find(|&c| tree.node(c).is_dir).unwrap();
         h.app.apply_actions(FrameActions {
             drill: Some(sub),
@@ -1669,7 +1913,7 @@ mod tests {
         h.app.start_scan(dir.path().join("sub"));
         h.key(Key::Escape);
         let (tree, current, _) = h.loaded_state();
-        assert_eq!((tree.len(), current), (entries, sub));
+        assert_eq!((tree.nodes.len(), current), (entries, sub));
         assert_eq!(h.app.last_dir.as_deref(), Some(dir.path()));
 
         // Failed: the map is back and the error is shown.
@@ -1680,7 +1924,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
             h.app.poll_scan(&h.ctx);
         }
-        assert_eq!(h.loaded_state().0.len(), entries);
+        assert_eq!(h.loaded_state().0.nodes.len(), entries);
         assert!(h.app.last_error.is_some());
 
         h.app.apply_actions(FrameActions {
@@ -1713,6 +1957,7 @@ mod tests {
             ..Default::default()
         };
         app.opts.min_side = 11.5;
+        app.opts.levels = ALL_LEVELS;
         app.opts.show_percent = false;
         app.opts.show_legend = false;
         app.opts.colorblind = true;
@@ -1727,6 +1972,7 @@ mod tests {
         assert!(!restored.opts.show_percent && !restored.opts.show_legend);
         assert!(!restored.opts.binary);
         assert_eq!(restored.opts.min_side, 11.5);
+        assert_eq!(restored.opts.levels, ALL_LEVELS);
 
         // Nonsense and empty storage leave the defaults alone.
         let mut fresh = FoldarionApp::default();
@@ -1829,6 +2075,135 @@ mod tests {
             panic!("no tree loaded");
         };
         assert_eq!(marks.ids().len(), 1);
+    }
+
+    /// Asks for a rescan of `id` and waits until it is in place.
+    fn rescan(h: &mut Harness, id: NodeId) {
+        h.app.apply_actions(FrameActions {
+            rescan: Some(id),
+            ..Default::default()
+        });
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            h.app.poll_rescans(&h.ctx);
+            h.frame(vec![]);
+            match &h.app.state {
+                AppState::Loaded { rescans, .. } if rescans.is_empty() => return,
+                _ => assert!(Instant::now() < deadline, "rescan did not finish"),
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn rescanning_a_folder_keeps_the_view() {
+        let dir = sample_dir();
+        let sub_path = dir.path().join("sub");
+        std::fs::create_dir(sub_path.join("deep")).unwrap();
+        std::fs::write(sub_path.join("deep/y"), vec![0; 500]).unwrap();
+        std::fs::write(sub_path.join("gone"), vec![0; 500]).unwrap();
+        let mut h = Harness::loaded(dir.path());
+        let [sub, deep, y, gone, f0] = ["sub", "deep", "y", "gone", "f0"].map(|n| find(&mut h, n));
+        for mark in [gone, y, f0] {
+            h.app.apply_actions(FrameActions {
+                mark: Some(mark),
+                ..Default::default()
+            });
+        }
+        h.app.apply_actions(FrameActions {
+            drill: Some(deep),
+            ..Default::default()
+        });
+        *h.loaded_state().2 = Some(y);
+        h.frame(vec![]);
+
+        std::fs::remove_file(sub_path.join("gone")).unwrap();
+        std::fs::write(sub_path.join("new"), vec![0; 7000]).unwrap();
+        rescan(&mut h, sub);
+
+        let [deep, y] = ["deep", "y"].map(|n| find(&mut h, n));
+        let (tree, current, selected) = h.loaded_state();
+        assert_eq!(tree.node(sub).size, 90_000 + 500 + 7000);
+        assert_eq!(tree.node(0).size, 90_000 + 500 + 7000 + 20 * 1000);
+        assert_eq!((current, *selected), (deep, Some(y)));
+        let AppState::Loaded {
+            tree,
+            marks,
+            entries,
+            outline,
+            ..
+        } = &h.app.state
+        else {
+            panic!("no tree loaded");
+        };
+        let mut marked = marks.ids().to_vec();
+        marked.sort_unstable();
+        assert_eq!(marked, [f0, y], "the vanished file is no longer marked");
+        // The root, 20 files, "sub", its two files, and "deep" with "y".
+        assert_eq!(*entries, 26);
+        assert!(outline.expanded().any(|id| id == deep));
+        assert!(outline.expanded().all(|id| tree.path_is_exact(id)));
+
+        // The open folder disappears: its parent is shown.
+        std::fs::remove_dir_all(sub_path.join("deep")).unwrap();
+        rescan(&mut h, sub);
+        assert_eq!(h.loaded_state().1, sub);
+        // The rescanned folder itself disappears.
+        std::fs::remove_dir_all(&sub_path).unwrap();
+        rescan(&mut h, sub);
+        let (tree, current, _) = h.loaded_state();
+        assert_eq!((current, tree.node(0).size), (0, 20 * 1000));
+    }
+
+    #[test]
+    fn deleting_during_a_rescan_does_not_bring_the_file_back() {
+        let dir = sample_dir();
+        let mut h = Harness::loaded(dir.path());
+        let (sub, x) = (find(&mut h, "sub"), find(&mut h, "x"));
+        // This scan has seen "x" already.
+        h.app.apply_actions(FrameActions {
+            rescan: Some(sub),
+            ..Default::default()
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        std::fs::remove_file(dir.path().join("sub/x")).unwrap();
+        h.app.remove_nodes(&[x]);
+        rescan(&mut h, sub);
+        assert_eq!(h.loaded_state().0.node(sub).size, 0);
+    }
+
+    #[test]
+    fn arrow_keys_work_in_the_folder_tree() {
+        let dir = sample_dir();
+        let mut h = Harness::loaded(dir.path());
+        let (sub, x) = (find(&mut h, "sub"), find(&mut h, "x"));
+        let at = |h: &mut Harness| {
+            let (_, current, selected) = h.loaded_state();
+            (current, *selected)
+        };
+        h.key(Key::T);
+        // Down to "sub", unfold it, step in, back out, fold it, up to the root.
+        h.key(Key::ArrowDown);
+        assert_eq!(at(&mut h), (sub, None));
+        h.key(Key::ArrowRight);
+        assert_eq!(at(&mut h), (sub, None));
+        h.key(Key::ArrowRight);
+        assert_eq!(at(&mut h), (sub, Some(x)));
+        h.key(Key::ArrowLeft);
+        assert_eq!(at(&mut h), (sub, None));
+        h.key(Key::ArrowLeft);
+        h.key(Key::ArrowDown);
+        let next = at(&mut h);
+        assert!(next.0 == 0 && next.1 != Some(x), "\"sub\" is folded");
+        h.key(Key::ArrowUp);
+        h.key(Key::ArrowUp);
+        h.key(Key::ArrowUp);
+        assert_eq!(at(&mut h), (0, None));
+
+        // A click on the map takes the keys back.
+        h.click(Pos2::new(700.0, 400.0));
+        h.key(Key::ArrowRight);
+        assert!(at(&mut h).1.is_some());
     }
 
     #[test]
