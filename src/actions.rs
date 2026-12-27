@@ -58,10 +58,12 @@ pub enum TrashOutcome {
 }
 
 /// Asks for confirmation (native dialog) and, if granted, moves `paths` to the
-/// trash. `total` is their formatted size. Never uses `fs::remove`:
+/// trash. `total` is their formatted size. The dialog belongs to `window`, or it
+/// could open on another monitor. Never uses `fs::remove`:
 /// user-facing deletes go to the trash.
-pub fn confirm_and_trash(paths: &[PathBuf], total: &str) -> TrashOutcome {
+pub fn confirm_and_trash(paths: &[PathBuf], total: &str, window: &eframe::Frame) -> TrashOutcome {
     let confirmed = rfd::MessageDialog::new()
+        .set_parent(window)
         .set_level(rfd::MessageLevel::Warning)
         .set_title("Move to trash")
         .set_description(confirmation_text(paths, total))

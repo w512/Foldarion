@@ -21,6 +21,12 @@ pub fn install(ctx: &egui::Context) {
         style.spacing.item_spacing = Vec2::new(8.0, 6.0);
         style.spacing.button_padding = Vec2::new(10.0, 5.0);
         style.spacing.menu_margin = Margin::same(8);
+        // Debug builds of egui flash a red frame where one widget replaces
+        // another. In the folder tree rows do so whenever one is unfolded.
+        #[cfg(debug_assertions)]
+        {
+            style.debug.warn_if_rect_changes_id = false;
+        }
     });
 }
 

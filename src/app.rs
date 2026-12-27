@@ -1157,7 +1157,7 @@ impl FoldarionApp {
     /// Applies the actions collected during the frame. Scanning wins over
     /// drilling; drilling wins over a same-frame selection (a double-click
     /// also fires a single click) and resets the selection.
-    fn apply_actions(&mut self, act: FrameActions) {
+    fn apply_actions(&mut self, act: FrameActions, window: &eframe::Frame) {
         if act.dismiss_error {
             self.last_error = None;
         }
@@ -1235,9 +1235,9 @@ impl FoldarionApp {
             }
             if act.trash_marked {
                 let ids = marks.ids().to_vec();
-                self.trash(&ids);
+                self.trash(&ids, window);
             } else if let Some(id) = act.trash {
-                self.trash(&[id]);
+                self.trash(&[id], window);
             }
         }
     }
@@ -1246,7 +1246,7 @@ impl FoldarionApp {
     /// place — a full rescan can take minutes on a whole-disk tree (the Rescan
     /// button stays as the from-scratch fallback). A failure lands in
     /// `last_error` (status bar) — never silently ignored.
-    fn trash(&mut self, ids: &[NodeId]) {
+    fn trash(&mut self, ids: &[NodeId], window: &eframe::Frame) {
         let AppState::Loaded { tree, .. } = &self.state else {
             return;
         };
@@ -1254,7 +1254,7 @@ impl FoldarionApp {
         let size = ids.iter().map(|&id| tree.node(id).size).sum();
         let total = format_bytes(size, self.opts.binary);
         if let TrashOutcome::Done { removed, error } =
-            crate::actions::confirm_and_trash(&paths, &total)
+            crate::actions::confirm_and_trash(&paths, &total, window)
         {
             let removed: Vec<NodeId> = removed.into_iter().map(|i| ids[i]).collect();
             self.remove_nodes(&removed);
@@ -1373,7 +1373,7 @@ impl eframe::App for FoldarionApp {
         self.update_volumes(ctx);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         // Actions collected while drawing, applied at the end of the frame.
         let mut act = FrameActions::default();
 
@@ -1497,7 +1497,7 @@ impl eframe::App for FoldarionApp {
         self.show_top = show_top;
         self.search = search;
 
-        self.apply_actions(act);
+        self.apply_actions(act, frame);
     }
 }
 
@@ -1769,6 +1769,8 @@ mod tests {
     struct Harness {
         ctx: egui::Context,
         app: FoldarionApp,
+        /// What the last frame drew.
+        shapes: Vec<egui::epaint::ClippedShape>,
     }
 
     impl Harness {
@@ -1779,6 +1781,7 @@ mod tests {
             let mut h = Self {
                 ctx,
                 app: FoldarionApp::default(),
+                shapes: Vec::new(),
             };
             h.scan(root);
             h
@@ -1811,7 +1814,12 @@ mod tests {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0))),
                 ..input
             };
-            let _ = self.ctx.run_ui(input, |ui| self.app.ui(ui, &mut frame));
+            let output = self.ctx.run_ui(input, |ui| self.app.ui(ui, &mut frame));
+            self.shapes = output.shapes;
+        }
+
+        fn act(&mut self, act: FrameActions) {
+            self.app.apply_actions(act, &eframe::Frame::_new_kittest());
         }
 
         fn key(&mut self, key: Key) {
@@ -1903,7 +1911,7 @@ mod tests {
         let (tree, root, _) = h.loaded_state();
         let entries = tree.nodes.len();
         let sub = tree.children(root).find(|&c| tree.node(c).is_dir).unwrap();
-        h.app.apply_actions(FrameActions {
+        h.act(FrameActions {
             drill: Some(sub),
             ..Default::default()
         });
@@ -1927,7 +1935,7 @@ mod tests {
         assert_eq!(h.loaded_state().0.nodes.len(), entries);
         assert!(h.app.last_error.is_some());
 
-        h.app.apply_actions(FrameActions {
+        h.act(FrameActions {
             dismiss_error: true,
             ..Default::default()
         });
@@ -2017,12 +2025,12 @@ mod tests {
         // Space marks the selected block.
         *h.loaded_state().2 = Some(f0);
         h.key(Key::Space);
-        h.app.apply_actions(FrameActions {
+        h.act(FrameActions {
             mark: Some(sub),
             ..Default::default()
         });
         // Look into the marked folder, then remove everything marked.
-        h.app.apply_actions(FrameActions {
+        h.act(FrameActions {
             drill: Some(sub),
             ..Default::default()
         });
@@ -2079,7 +2087,7 @@ mod tests {
 
     /// Asks for a rescan of `id` and waits until it is in place.
     fn rescan(h: &mut Harness, id: NodeId) {
-        h.app.apply_actions(FrameActions {
+        h.act(FrameActions {
             rescan: Some(id),
             ..Default::default()
         });
@@ -2105,12 +2113,12 @@ mod tests {
         let mut h = Harness::loaded(dir.path());
         let [sub, deep, y, gone, f0] = ["sub", "deep", "y", "gone", "f0"].map(|n| find(&mut h, n));
         for mark in [gone, y, f0] {
-            h.app.apply_actions(FrameActions {
+            h.act(FrameActions {
                 mark: Some(mark),
                 ..Default::default()
             });
         }
-        h.app.apply_actions(FrameActions {
+        h.act(FrameActions {
             drill: Some(deep),
             ..Default::default()
         });
@@ -2161,7 +2169,7 @@ mod tests {
         let mut h = Harness::loaded(dir.path());
         let (sub, x) = (find(&mut h, "sub"), find(&mut h, "x"));
         // This scan has seen "x" already.
-        h.app.apply_actions(FrameActions {
+        h.act(FrameActions {
             rescan: Some(sub),
             ..Default::default()
         });
@@ -2204,6 +2212,27 @@ mod tests {
         h.click(Pos2::new(700.0, 400.0));
         h.key(Key::ArrowRight);
         assert!(at(&mut h).1.is_some());
+    }
+
+    /// Debug builds of egui frame widgets in red when another one takes their
+    /// place, which is what rows of a list do all the time.
+    #[test]
+    fn unfolding_a_folder_shows_no_debug_frames() {
+        let dir = sample_dir();
+        let mut h = Harness::loaded(dir.path());
+        style::install(&h.ctx);
+        let sub = find(&mut h, "sub");
+        h.key(Key::T);
+        h.key(Key::ArrowDown);
+        assert_eq!(h.loaded_state().1, sub);
+        for key in [Key::ArrowRight, Key::ArrowLeft] {
+            h.key(key);
+            let framed = h.shapes.iter().any(|s| match &s.shape {
+                egui::Shape::Rect(rect) => rect.stroke.color == Color32::RED,
+                _ => false,
+            });
+            assert!(!framed, "debug frames are drawn");
+        }
     }
 
     #[test]
@@ -2257,7 +2286,7 @@ mod tests {
             }
             _ => panic!("no tree loaded"),
         };
-        h.app.apply_actions(toggle());
+        h.act(toggle());
         h.frame(vec![]);
         assert_eq!(state(&h), Some((800, 2)));
 
@@ -2265,9 +2294,9 @@ mod tests {
         h.app.remove_nodes(&[a]);
         assert_eq!(state(&h), Some((300, 1)));
 
-        h.app.apply_actions(toggle());
+        h.act(toggle());
         assert_eq!(state(&h), None);
-        h.app.apply_actions(toggle());
+        h.act(toggle());
         h.key(Key::Escape);
         assert_eq!(state(&h), None);
     }
