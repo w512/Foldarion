@@ -1,5 +1,6 @@
 //! Background scanner: `jwalk` traversal + arena construction + aggregation.
 
+use super::disk_space::DiskSpace;
 use super::message::ScanUpdate;
 use super::mounts;
 use crate::model::{Node, NodeId, Tree, aggregate_sizes, link};
@@ -15,11 +16,11 @@ use std::thread;
 /// How often to send a progress update (once per N processed entries).
 const PROGRESS_EVERY: u64 = 4096;
 
-/// jwalk walk whose per-entry `client_state` carries the file's byte length
-/// (`None` if the `stat` failed), computed on jwalk's parallel workers so the
+/// jwalk walk whose per-entry `client_state` carries the file's length and
+/// its space on disk (`None` if the `stat` failed), computed on jwalk's parallel workers so the
 /// `stat` calls are not serialized on our scan thread. `ReadDirState` is
 /// unused (`()`).
-type SizedWalk = WalkDirGeneric<((), Option<u64>)>;
+type SizedWalk = WalkDirGeneric<((), Option<(u64, u64)>)>;
 
 /// Handle to a running scan: the update channel + the cancellation flag.
 pub struct ScanHandle {
@@ -189,6 +190,7 @@ fn run_scan(
     // The walk gets its own thread pool (0 = default size). On the shared global
     // pool, workers of a previous scan stuck in a syscall (dead network mount)
     // would make jwalk give up after a timeout and fail this scan.
+    let space = DiskSpace::new(&root);
     let walk = SizedWalk::new(&root)
         .skip_hidden(false)
         .parallelism(Parallelism::RayonNewPool(0))
@@ -210,7 +212,10 @@ fn run_scan(
                 let ft = child.file_type();
                 if !ft.is_dir() && !ft.is_symlink() {
                     // `None` = the stat failed; counted as skipped below.
-                    child.client_state = child.metadata().map(|m| m.len()).ok();
+                    child.client_state = child
+                        .metadata()
+                        .map(|m| (m.len(), space.of(&child.path(), &m)))
+                        .ok();
                 }
             }
         });
@@ -244,19 +249,19 @@ fn run_scan(
         // for us it is the scanned folder, so treat it as a directory.
         let is_dir = file_type.is_dir() || (depth == 0 && entry.read_children_path.is_some());
         let is_symlink = file_type.is_symlink();
-        // File size (logical `len()`) was computed on a worker in the callback
+        // Both sizes were computed on a worker in the callback
         // above. Folders and symlinks are 0 (folders are aggregated; symlinks
         // are not dereferenced).
-        let size = if is_dir || is_symlink {
-            0
-        } else if let Some(len) = entry.client_state {
-            len
+        let (size, other_size) = if is_dir || is_symlink {
+            (0, 0)
+        } else if let Some(sizes) = entry.client_state {
+            sizes
         } else {
             // The worker's stat failed (permissions): the entry stays in the
             // tree (its name is known) but its size is missing, so it counts
             // toward `skipped` like other unreadable items.
             unread = true;
-            0
+            (0, 0)
         };
         // `Owned` from `to_string_lossy` means the name was invalid UTF-8 and
         // characters were replaced: a path rebuilt through this node will not
@@ -274,6 +279,7 @@ fn run_scan(
             nodes.push(Node {
                 name,
                 size,
+                other_size,
                 parent: id, // for the root, parent == its own id
                 first_child: None,
                 next_sibling: None,
@@ -299,6 +305,7 @@ fn run_scan(
             nodes.push(Node {
                 name,
                 size,
+                other_size,
                 parent,
                 first_child: None,
                 next_sibling,
@@ -343,6 +350,7 @@ fn run_scan(
         nodes,
         root: 0,
         root_path: root,
+        on_disk: false,
     };
     aggregate_sizes(&mut tree);
     let _ = tx.send(ScanUpdate::Done {

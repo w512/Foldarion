@@ -32,8 +32,11 @@ pub fn link(id: NodeId) -> Link {
 pub struct Node {
     /// Relative name segment (not the full path).
     pub name: Box<str>,
-    /// Size in bytes. For a file — its size; for a folder — the aggregate of its descendants.
+    /// Size in bytes by the measure in use, see [`Tree::on_disk`]. For a file —
+    /// its size; for a folder — the aggregate of its descendants.
     pub size: u64,
+    /// The same by the measure not in use.
+    pub other_size: u64,
     /// Parent index. For the root, `parent == its own id`.
     pub parent: NodeId,
     /// First child (children form a singly linked list via `next_sibling`).
@@ -53,6 +56,9 @@ pub struct Tree {
     pub root: NodeId,
     /// Absolute path of the root (stored once).
     pub root_path: PathBuf,
+    /// What `Node::size` is: the space taken on the disk, or else the length of
+    /// the files. Change it with [`measure`](Self::measure) only.
+    pub on_disk: bool,
 }
 
 impl Tree {
@@ -69,6 +75,27 @@ impl Tree {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty()
+    }
+
+    /// Switches between the length of the files and their space on the disk.
+    /// Everything that reads `size` follows.
+    pub fn measure(&mut self, on_disk: bool) {
+        if self.on_disk != on_disk {
+            self.on_disk = on_disk;
+            for node in &mut self.nodes {
+                std::mem::swap(&mut node.size, &mut node.other_size);
+            }
+        }
+    }
+
+    /// The length and the space on the disk, whichever is in use.
+    pub fn both_sizes(&self, id: NodeId) -> (u64, u64) {
+        let node = self.node(id);
+        if self.on_disk {
+            (node.other_size, node.size)
+        } else {
+            (node.size, node.other_size)
+        }
     }
 
     /// Iterator over a node's children (walks the singly linked sibling list).
@@ -123,7 +150,8 @@ impl Tree {
             return;
         }
         let parent = self.nodes[id as usize].parent;
-        let removed = self.nodes[id as usize].size;
+        let removed = &self.nodes[id as usize];
+        let (removed, removed_other) = (removed.size, removed.other_size);
 
         // Unlink from the parent's singly linked child list.
         let next = self.nodes[id as usize].next_sibling;
@@ -146,6 +174,7 @@ impl Tree {
         loop {
             let n = &mut self.nodes[cur as usize];
             n.size = n.size.saturating_sub(removed);
+            n.other_size = n.other_size.saturating_sub(removed_other);
             if cur == self.root {
                 break;
             }
@@ -156,6 +185,7 @@ impl Tree {
         let node = &mut self.nodes[id as usize];
         node.name = "".into();
         node.size = 0;
+        node.other_size = 0;
     }
 
     /// Blanks everything inside `id`, which also frees the name strings. The
@@ -167,13 +197,15 @@ impl Tree {
             let node = &mut self.nodes[n as usize];
             node.name = "".into();
             node.size = 0;
+            node.other_size = 0;
         }
     }
 
     /// Replaces the content of folder `id` with that of `fresh`, a new scan of
     /// it, and corrects the sizes above. Everything inside gets new ids: node
     /// `n` of `fresh` becomes the returned base plus `n` (its root stays `id`).
-    pub fn replace(&mut self, id: NodeId, fresh: Tree) -> NodeId {
+    pub fn replace(&mut self, id: NodeId, mut fresh: Tree) -> NodeId {
+        fresh.measure(self.on_disk);
         self.blank_below(id);
         // Appending keeps every parent before its children.
         let base = self.nodes.len() as NodeId - 1;
@@ -189,6 +221,7 @@ impl Tree {
 
         let node = &mut self.nodes[id as usize];
         let old = std::mem::replace(&mut node.size, root.size);
+        let old_other = std::mem::replace(&mut node.other_size, root.other_size);
         node.first_child = moved(root.first_child);
         node.is_dir = root.is_dir;
         let mut cur = id;
@@ -196,6 +229,7 @@ impl Tree {
             cur = self.nodes[cur as usize].parent;
             let n = &mut self.nodes[cur as usize];
             n.size = n.size.saturating_sub(old) + root.size;
+            n.other_size = n.other_size.saturating_sub(old_other) + root.other_size;
         }
         base
     }
@@ -253,9 +287,9 @@ mod tests {
     /// stays compact (per-node budget matters for trees of millions of nodes).
     #[test]
     fn node_stays_compact() {
-        // Box<str> (16) + size (8) + parent (4) + 2 links (4+4) + 2 bools/pad.
+        // Box<str> (16) + 2 sizes (8+8) + parent (4) + 2 links (4+4) + 2 bools/pad.
         assert!(
-            std::mem::size_of::<Node>() <= 40,
+            std::mem::size_of::<Node>() <= 48,
             "Node grew to {} bytes",
             std::mem::size_of::<Node>()
         );
@@ -266,6 +300,7 @@ mod tests {
         let node = |name: &str, size: u64, parent, first_child, next_sibling, is_dir| Node {
             name: name.into(),
             size,
+            other_size: 2 * size,
             parent,
             first_child,
             next_sibling,
@@ -284,6 +319,7 @@ mod tests {
             ],
             root: 0,
             root_path: PathBuf::from("/root"),
+            on_disk: false,
         };
 
         // Detach a middle/last sibling (f2): unlinked via its previous sibling.
@@ -309,6 +345,7 @@ mod tests {
         let node = |name: &str, size, parent, first_child, next_sibling, is_dir| Node {
             name: name.into(),
             size,
+            other_size: 2 * size,
             parent,
             first_child,
             next_sibling,
@@ -325,6 +362,7 @@ mod tests {
             ],
             root: 0,
             root_path: "/root".into(),
+            on_disk: false,
         };
         // a(0) -> [sub(1) -> [x(2) = 7], y(3) = 3]
         let fresh = Tree {
@@ -336,6 +374,7 @@ mod tests {
             ],
             root: 0,
             root_path: "/root/a".into(),
+            on_disk: false,
         };
         let base = tree.replace(1, fresh);
         assert_eq!((tree.node(0).size, tree.node(1).size), (35, 10));
@@ -354,6 +393,7 @@ mod tests {
         let node = |parent: NodeId, name_lossy: bool| Node {
             name: "x".into(),
             size: 0,
+            other_size: 0,
             parent,
             first_child: None,
             next_sibling: None,
@@ -370,6 +410,7 @@ mod tests {
             ],
             root: 0,
             root_path: PathBuf::from("/root"),
+            on_disk: false,
         };
         assert!(!tree.path_is_exact(1), "the lossy node itself");
         assert!(!tree.path_is_exact(2), "a child below a lossy segment");

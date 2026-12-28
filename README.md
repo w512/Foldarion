@@ -42,11 +42,11 @@ Once it is running, click **Choose folder…**, open the **Disk…** menu to sca
 ### The macOS app
 
 ```sh
-scripts/bundle-macos.sh              # for this Mac's processor
-scripts/bundle-macos.sh --universal  # for Apple Silicon and Intel
+scripts/package-macos.sh              # for this Mac's processor
+scripts/package-macos.sh --universal  # for Apple Silicon and Intel
 ```
 
-The finished app is `target/dist/Foldarion.app`; you can move it to Applications and open it with a double click. It is signed locally (ad hoc), so a copy downloaded on another Mac has to be allowed once in System Settings.
+The finished app is `target/dist/Foldarion.app`; you can move it to Applications and open it with a double click. It is signed locally (ad hoc), so a copy downloaded on another Mac has to be allowed once in System Settings. [RELEASING.md](RELEASING.md) describes how to build a signed and notarized DMG to give away.
 
 ## Controls
 
@@ -67,7 +67,8 @@ The finished app is `target/dist/Foldarion.app`; you can move it to Applications
 
 ## How sizes are counted
 
-- The size of a folder is the sum of the logical sizes (`metadata.len()`) of everything in it, not the number of blocks taken in the filesystem.
+- The size of a folder is the sum of the sizes of everything in it. By default this is the length of the files; **View → Size** can switch to the space they really take on the disk (**Space on disk**). It is smaller for sparse and compressed files and for cloud files that are not downloaded, and larger for tiny ones. The tooltip shows both numbers.
+- Copies of files that share space on the disk (APFS clones, reflinks) are each counted in full.
 - Symbolic links are not followed and count as `0` bytes, which rules out cycles and double counting.
 - Items that cannot be accessed do not stop a scan. The number of skipped items is shown in the status bar, and the total may be too low.
 - Hard links may be counted several times in the current version.

@@ -192,6 +192,7 @@ mod tests {
         let node = |name: &str, size, parent, child: u32, next: u32| Node {
             name: name.into(),
             size,
+            other_size: 2 * size,
             parent,
             first_child: (child > 0).then(|| link(child)).flatten(),
             next_sibling: (next > 0).then(|| link(next)).flatten(),
@@ -208,6 +209,7 @@ mod tests {
             ],
             root: 0,
             root_path: "/r".into(),
+            on_disk: false,
         }
     }
 

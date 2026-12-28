@@ -474,7 +474,11 @@ impl FoldarionApp {
             let whole = tree.node(whole).size.max(1);
             format!("{:.1}%", node.size as f64 / whole as f64 * 100.0)
         };
-        let mut rows = vec![("Size".to_owned(), bytes(node.size))];
+        let (length, on_disk) = tree.both_sizes(id);
+        let mut rows = vec![
+            ("Size".to_owned(), bytes(length)),
+            ("On disk".into(), bytes(on_disk)),
+        ];
         if !node.is_dir {
             rows.push(("Type".into(), Category::of(node).label().into()));
         }
@@ -1058,8 +1062,9 @@ impl FoldarionApp {
         // The whole scan; the open folder is in the details.
         let size = loaded.tree.node(loaded.tree.root()).size;
         let total = format!(
-            "Total: {} in {} entries",
+            "Total: {}{} in {} entries",
             format_bytes(size, self.settings.opts.binary),
+            if loaded.tree.on_disk { " on disk" } else { "" },
             format_count(loaded.entries)
         );
         let mut parts = vec![div().flex_none().child(total).into_any_element()];
@@ -1438,6 +1443,15 @@ fn view_menu(app: &Entity<FoldarionApp>, _: &Entity<PopoverState>, cx: &mut App)
             radio("units", i, label, opts.binary == binary)
                 .on_click(change(Box::new(move |s| s.opts.binary = binary)))
         });
+    let measures = [("File size", false), ("Space on disk", true)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (label, on_disk))| {
+            let app = app.clone();
+            radio("measure", i, label, settings.on_disk == on_disk).on_click(move |_, _, cx| {
+                app.update(cx, |app, cx| app.measure(on_disk, cx));
+            })
+        });
     let levels = LEVELS.into_iter().enumerate().map(|(i, (levels, label))| {
         radio("levels", i, label, opts.levels == levels)
             .on_click(change(Box::new(move |s| s.opts.levels = levels)))
@@ -1449,6 +1463,7 @@ fn view_menu(app: &Entity<FoldarionApp>, _: &Entity<PopoverState>, cx: &mut App)
         .gap_4()
         .child(group("Color scheme", cx).children(schemes))
         .child(group("Theme", cx).children(themes))
+        .child(group("Size", cx).children(measures))
         .child(group("Units", cx).children(units));
     let right = div()
         .flex()

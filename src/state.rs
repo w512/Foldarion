@@ -26,6 +26,9 @@ const SCAN_DIED: &str = "The scan stopped unexpectedly";
 #[derive(Default)]
 pub struct Session {
     pub state: AppState,
+    /// Sizes are the space on the disk rather than the length of the files.
+    /// Change it with [`measure`](Self::measure) only.
+    pub on_disk: bool,
     /// The last failure, shown in the status bar until dismissed.
     pub last_error: Option<String>,
     /// Mounted volumes, read in the background.
@@ -167,6 +170,23 @@ impl Session {
         }
     }
 
+    /// Chooses what sizes mean, for this tree and the next ones.
+    pub fn measure(&mut self, on_disk: bool) {
+        self.on_disk = on_disk;
+        let loaded = match &mut self.state {
+            AppState::Loaded(loaded) => Some(loaded),
+            // It may come back.
+            AppState::Scanning(scanning) => scanning.previous.as_mut(),
+            AppState::Idle => None,
+        };
+        if let Some(loaded) = loaded
+            && loaded.tree.on_disk != on_disk
+        {
+            loaded.tree.measure(on_disk);
+            loaded.refresh_derived();
+        }
+    }
+
     pub fn start_scan(&mut self, root: PathBuf, one_volume: bool) {
         self.last_error = None;
         let previous = match std::mem::take(&mut self.state) {
@@ -240,10 +260,11 @@ impl Session {
                     continue;
                 }
                 Ok(ScanUpdate::Done {
-                    tree,
+                    mut tree,
                     skipped,
                     excluded,
                 }) => {
+                    tree.measure(self.on_disk);
                     let one_volume = scanning.handle.one_volume;
                     let loaded = Loaded::new(tree, skipped, excluded, one_volume);
                     self.state = AppState::Loaded(Box::new(loaded));

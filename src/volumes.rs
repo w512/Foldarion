@@ -33,9 +33,16 @@ fn list() -> Vec<Volume> {
             available: d.available_space(),
         })
         .collect();
+    vols.retain(|v| !is_system_part(&v.mount_point));
     vols.sort_by(|a, b| a.mount_point.cmp(&b.mount_point));
     vols.dedup_by(|a, b| a.mount_point == b.mount_point);
     vols
+}
+
+/// macOS splits its disk into several volumes that share one space. The user
+/// knows them as `/`, through which their content is reached as well.
+fn is_system_part(mount_point: &Path) -> bool {
+    cfg!(target_os = "macos") && mount_point.starts_with("/System/Volumes")
 }
 
 /// The volume among `volumes` that contains `path`: the one whose mount point is
@@ -148,6 +155,16 @@ mod tests {
         assert_eq!(mount("/mnt/data/x"), Some("/mnt/data".into()));
         assert_eq!(mount("/mnt/database"), Some("/mnt".into()));
         assert_eq!(mount("/home"), Some("/".into()));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_system_disk_is_listed_once() {
+        let volumes = list();
+        let listed = |path: &str| volumes.iter().any(|v| v.mount_point == Path::new(path));
+        assert!(listed("/"));
+        assert!(!listed("/System/Volumes/Data"));
+        assert!(!is_system_part(Path::new("/Volumes/USB")));
     }
 
     #[test]

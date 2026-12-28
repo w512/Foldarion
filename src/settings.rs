@@ -66,6 +66,8 @@ pub struct Settings {
     pub show_tree: bool,
     /// Leave other volumes mounted below the scanned folder out of the scan.
     pub one_volume: bool,
+    /// Sizes are the space on the disk rather than the length of the files.
+    pub on_disk: bool,
     pub window: Option<WindowPlace>,
 }
 
@@ -78,6 +80,7 @@ impl Default for Settings {
             show_top: false,
             show_tree: true,
             one_volume: true,
+            on_disk: false,
             window: None,
         }
     }
@@ -159,6 +162,7 @@ impl Settings {
                 "show_top" => flag(&mut s.show_top),
                 "show_tree" => flag(&mut s.show_tree),
                 "one_volume" => flag(&mut s.one_volume),
+                "size" => s.on_disk = value == "disk",
                 "window" => s.window = parse_window(value),
                 _ => {}
             }
@@ -188,6 +192,10 @@ impl Settings {
             ("show_top", flag(self.show_top)),
             ("show_tree", flag(self.show_tree)),
             ("one_volume", flag(self.one_volume)),
+            (
+                "size",
+                if self.on_disk { "disk" } else { "length" }.to_owned(),
+            ),
         ];
         // A path that does not survive as one line of text is not kept.
         if let Some(dir) = self.last_dir.as_ref().and_then(|dir| dir.to_str())
@@ -244,6 +252,7 @@ mod tests {
             show_top: true,
             show_tree: false,
             one_volume: false,
+            on_disk: true,
             window: Some(WindowPlace {
                 bounds: [-10.0, 20.5, 800.0, 600.0],
                 maximized: true,

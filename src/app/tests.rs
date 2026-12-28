@@ -662,6 +662,41 @@ fn tooltip_waits_for_the_pointer_to_rest(cx: &mut TestAppContext) {
     assert!(!shown(&mut h));
 }
 
+#[cfg(unix)]
+#[gpui_kit::test]
+fn sizes_can_be_the_space_on_the_disk(cx: &mut TestAppContext) {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    std::fs::write(dir.path().join("sub/full"), vec![1; 200_000]).unwrap();
+    // Long, but almost nothing of it is stored.
+    let sparse = std::fs::File::create(dir.path().join("sparse")).unwrap();
+    sparse.set_len(50_000_000).unwrap();
+    let blocks = |name: &str| std::fs::metadata(dir.path().join(name)).unwrap().blocks() * 512;
+
+    let mut h = Harness::loaded(dir.path(), cx);
+    let (sub, sparse) = (h.find("sub"), h.find("sparse"));
+    let sizes = |h: &mut Harness| h.with(|l| (l.tree.node(0).size, l.tree.node(sub).size));
+    assert_eq!(sizes(&mut h), (50_200_000, 200_000));
+    assert_eq!(h.with(|loaded| loaded.top[0]), sparse);
+
+    // The choice also holds for a tree that is replaced by a scan just then.
+    h.start_scan(&dir.path().join("sub"));
+    h.update(|app, _, cx| app.measure(true, cx));
+    h.keys("escape");
+    let expected = (blocks("sub/full") + blocks("sparse"), blocks("sub/full"));
+    assert_eq!(sizes(&mut h), expected);
+    assert_ne!(h.with(|loaded| loaded.top[0]), sparse);
+
+    // For a rescanned folder, and for a new scan.
+    h.rescan(sub);
+    assert_eq!(sizes(&mut h), expected);
+    h.scan(dir.path());
+    assert_eq!(h.with(|loaded| loaded.tree.node(0).size), expected.0);
+    h.update(|app, _, cx| app.measure(false, cx));
+    assert_eq!(h.with(|loaded| loaded.tree.node(0).size), 50_200_000);
+}
+
 #[gpui_kit::test]
 fn dropping_a_folder_scans_it(cx: &mut TestAppContext) {
     let dir = sample_dir();

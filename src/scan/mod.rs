@@ -1,5 +1,6 @@
 //! Background filesystem scanning.
 
+mod disk_space;
 mod message;
 mod mounts;
 mod scanner;

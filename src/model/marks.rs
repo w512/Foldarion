@@ -80,6 +80,7 @@ mod tests {
         let node = |size, parent| Node {
             name: "n".into(),
             size,
+            other_size: 2 * size,
             parent,
             first_child: None,
             next_sibling: None,
@@ -96,6 +97,7 @@ mod tests {
             ],
             root: 0,
             root_path: "/r".into(),
+            on_disk: false,
         }
     }
 

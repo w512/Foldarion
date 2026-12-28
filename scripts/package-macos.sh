@@ -1,17 +1,20 @@
 #!/bin/sh
 # Builds target/dist/Foldarion.app.
-#   scripts/bundle-macos.sh              for this Mac's processor
-#   scripts/bundle-macos.sh --universal  for Apple Silicon and Intel
-# The app is signed ad hoc: it runs on the Mac that built it, but a copy
-# downloaded on another Mac has to be allowed in System Settings first.
+#   scripts/package-macos.sh              for this Mac's processor
+#   scripts/package-macos.sh --universal  for Apple Silicon and Intel
+# $FOLDARION_SIGN_IDENTITY is the fingerprint of a "Developer ID Application"
+# certificate to sign with. Without it the app is signed ad hoc: it runs on the
+# Mac that built it, but a copy downloaded on another Mac has to be allowed in
+# System Settings first. For a build to give away see RELEASING.md.
 set -eu
 cd "$(dirname "$0")/.."
 
 # What the Metal shaders of GPUI need.
 export MACOSX_DEPLOYMENT_TARGET=12.0
 target_dir=${CARGO_TARGET_DIR:-target}
-app="$target_dir/dist/Foldarion.app"
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+build=$(cat build-number)
+test -n "$version" && test "$build" -gt 0 || exit 1
 
 case "${1:-}" in
 "")
@@ -31,12 +34,16 @@ case "${1:-}" in
     ;;
 esac
 
-rm -rf "$app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-lipo -create "$@" -output "$app/Contents/MacOS/foldarion"
-cp assets/icon/icon.icns "$app/Contents/Resources/"
+# Assembled from scratch, so nothing of an earlier signature or ticket stays.
+mkdir -p "$target_dir/dist"
+stage=$(mktemp -d "$target_dir/dist/.package.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+bundle="$stage/Foldarion.app"
+mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
+lipo -create "$@" -output "$bundle/Contents/MacOS/foldarion"
+cp assets/icon/icon.icns "$bundle/Contents/Resources/"
 
-cat > "$app/Contents/Info.plist" <<PLIST
+cat > "$bundle/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -49,7 +56,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>CFBundleShortVersionString</key><string>$version</string>
-    <key>CFBundleVersion</key><string>$version</string>
+    <key>CFBundleVersion</key><string>$build</string>
     <key>LSMinimumSystemVersion</key><string>$MACOSX_DEPLOYMENT_TARGET</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
     <key>NSHighResolutionCapable</key><true/>
@@ -68,6 +75,17 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
-plutil -lint -s "$app/Contents/Info.plist"
-codesign --force --sign - "$app"
+plutil -lint -s "$bundle/Contents/Info.plist"
+if [ -n "${FOLDARION_SIGN_IDENTITY:-}" ]; then
+    # Apple only notarizes apps with the hardened runtime and a timestamp.
+    codesign --force --options runtime --timestamp \
+        --entitlements scripts/entitlements.plist \
+        --sign "$FOLDARION_SIGN_IDENTITY" "$bundle"
+else
+    codesign --force --sign - "$bundle"
+fi
+codesign --verify --strict "$bundle"
+app="$target_dir/dist/Foldarion.app"
+rm -rf "$app"
+mv "$bundle" "$app"
 echo "Built $app"

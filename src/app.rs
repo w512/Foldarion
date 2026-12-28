@@ -132,8 +132,12 @@ impl FoldarionApp {
             true
         });
 
+        let session = Session {
+            on_disk: settings.on_disk,
+            ..Default::default()
+        };
         Self {
-            session: Session::default(),
+            session,
             settings,
             settings_path,
             focus,
@@ -164,6 +168,12 @@ impl FoldarionApp {
         change(&mut self.settings);
         self.save_settings();
         cx.notify();
+    }
+
+    /// Chooses between the length of the files and their space on the disk.
+    fn measure(&mut self, on_disk: bool, cx: &mut Context<Self>) {
+        self.session.measure(on_disk);
+        self.change_settings(cx, |s| s.on_disk = on_disk);
     }
 
     /// Runs `change` on the loaded tree, if there is one, and redraws.

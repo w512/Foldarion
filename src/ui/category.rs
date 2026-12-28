@@ -197,6 +197,7 @@ mod tests {
         Node {
             name: name.into(),
             size: 1,
+            other_size: 1,
             parent: 0,
             first_child: None,
             next_sibling: None,
@@ -234,6 +235,7 @@ mod tests {
             nodes,
             root: 0,
             root_path: "/r".into(),
+            on_disk: false,
         };
         assert_eq!(
             totals(&tree),

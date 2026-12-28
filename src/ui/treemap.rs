@@ -604,6 +604,7 @@ mod tests {
         let node = |parent, is_dir: bool| Node {
             name: "n".into(),
             size: u64::from(!is_dir),
+            other_size: u64::from(!is_dir),
             parent,
             first_child: None,
             next_sibling: None,
@@ -626,6 +627,7 @@ mod tests {
             nodes,
             root: 0,
             root_path: "/r".into(),
+            on_disk: false,
         };
         aggregate_sizes(&mut tree);
         tree
