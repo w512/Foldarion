@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a Developer ID distribution and have Apple notarize the app and the disk image.
+"""Build a Developer ID distribution, have Apple notarize the app and the disk image, and sign the update feed.
 
 Nothing is published. The records in target/notary-<build> let --resume continue an interrupted run.
 """
@@ -121,6 +121,12 @@ def main():
             "app.foldarion", build, version):
         raise SystemExit("Unexpected application or version. Do not mix release builds")
     team = signing_team(app)
+    framework = app / "Contents/Frameworks/Sparkle.framework"
+    helpers = framework / "Versions/Current"
+    for part in (framework, helpers / "Autoupdate", helpers / "Updater.app",
+                 *helpers.glob("XPCServices/*.xpc")):
+        if signing_team(part) != team:
+            raise SystemExit(f"{part} is signed by another team")
     notarize("app", archive, app)
     run("spctl", "-a", "-t", "execute", "-vv", app)
     if not (state / "dmg.json").exists():
@@ -133,9 +139,12 @@ def main():
     checksum = Path(f"{image}.sha256")
     checksum.write_text(f"{digest(image)}  {image.name}\n")
     run("python3", "scripts/check-dmg-macos.py", image, "--release")
+    # The feed signs the final bytes, with the ticket attached.
+    run("python3", "scripts/appcast-macos.py", image)
+    run("python3", "scripts/check-sparkle-macos.py", dist / "appcast.xml")
     output = state / "assets"
     output.mkdir(exist_ok=True)
-    for artifact in (image, checksum):
+    for artifact in (image, checksum, dist / "appcast.xml"):
         shutil.copy2(artifact, output)
     print(f"Verified files in {output}. Nothing published.")
 

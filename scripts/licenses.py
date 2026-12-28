@@ -73,7 +73,9 @@ def collect():
         ["cargo", "metadata", "--format-version", "1", "--locked"]))
     packages = {(p["name"], p["version"]): p for p in metadata["packages"]}
     components = [("Rust standard library", "MIT OR Apache-2.0", "https://github.com/rust-lang/rust",
-                   sorted((texts / "rust").iterdir()))]
+                   sorted((texts / "rust").iterdir())),
+                  ("Sparkle (macOS)", "MIT", "https://github.com/sparkle-project/Sparkle",
+                   sorted((texts / "sparkle").iterdir()))]
     for key in sorted(linked()):
         package = packages[key]
         link = package["repository"] or f"https://crates.io/crates/{key[0]}"

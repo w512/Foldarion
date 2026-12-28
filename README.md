@@ -25,7 +25,17 @@
 - Deleting several items at once: mark them, check their total size, and move them to the trash in one go.
 - The last folder and the view settings are kept between runs.
 
-## Quick start
+## Install
+
+Download Foldarion from the [releases](https://github.com/w512/Foldarion/releases):
+
+- **macOS 12 or later**, Apple Silicon or Intel: the `.dmg`, signed and notarized.
+- **Windows 10 or 11**, x64: the `-setup.exe`. It is not signed, so Windows may show a warning.
+- **Linux**, x86_64 with Vulkan and glibc 2.39: the `.deb` or the `.AppImage`.
+
+The app is developed on macOS and has had little use on Windows and Linux so far. On macOS, **Foldarion → Check for Updates…** installs new versions.
+
+## Build from source
 
 You need stable Rust **1.88 or newer**.
 
@@ -52,7 +62,7 @@ scripts/package-macos.sh              # for this Mac's processor
 scripts/package-macos.sh --universal  # for Apple Silicon and Intel
 ```
 
-The finished app is `target/dist/Foldarion.app`; you can move it to Applications and open it with a double click. It is signed locally (ad hoc), so a copy downloaded on another Mac has to be allowed once in System Settings. [RELEASING.md](RELEASING.md) describes how to build a signed and notarized DMG to give away.
+The finished app is `target/dist/Foldarion.app`; you can move it to Applications and open it with a double click. It is signed locally (ad hoc), so a copy downloaded on another Mac has to be allowed once in System Settings. [RELEASING.md](RELEASING.md) describes how releases are made.
 
 ## Controls
 
@@ -98,7 +108,8 @@ The main parts of the project:
 - `src/state.rs` — the app state without the window: scanning, the open tree, marks, search;
 - `src/app.rs`, `src/app/` — the GPUI window: events, panels, tests;
 - `src/ui/` — drawing of the treemap, the folder tree, colors and icons;
-- `assets/icon/`, `scripts/` — the app icon and the macOS build.
+- `src/update.rs` — updates through [Sparkle](https://sparkle-project.org) on macOS;
+- `assets/icon/`, `scripts/` — the app icon, the packages and the releases.
 
 The release profile enables LTO and a single codegen unit and strips symbols, for a smaller and faster binary.
 

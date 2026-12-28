@@ -24,7 +24,7 @@ with tempfile.TemporaryDirectory(prefix="foldarion-install-") as directory:
         subprocess.run(["ditto", mount / "Foldarion.app", app], check=True)
     finally:
         subprocess.run(["hdiutil", "detach", "-quiet", mount], check=True)
-    subprocess.run(["codesign", "--verify", "--strict", app], check=True)
+    subprocess.run(["codesign", "--verify", "--deep", "--strict", app], check=True)
     if "--release" in sys.argv[2:]:
         for artifact in (image, app):
             subprocess.run(["xcrun", "stapler", "validate", artifact], check=True)
@@ -35,11 +35,17 @@ with tempfile.TemporaryDirectory(prefix="foldarion-install-") as directory:
     assert info["CFBundleIdentifier"] == "app.foldarion"
     assert image.name.startswith(f"Foldarion-{info['CFBundleShortVersionString']}-")
 
+    executable = app / "Contents/MacOS" / info["CFBundleExecutable"]
+    answer = subprocess.check_output([executable, "--version"], text=True).strip()
+    assert answer == f"Foldarion {info['CFBundleShortVersionString']}", answer
+    # The hardened runtime refuses a framework of another team.
+    answer = subprocess.check_output([executable, "--updater-probe"], text=True).strip()
+    assert answer == "updater: ok", answer
+
     # A home of its own keeps the settings of the user out of this.
     home = tmp / "home"
     home.mkdir()
     settings = home / "Library/Application Support/Foldarion/settings.conf"
-    executable = app / "Contents/MacOS" / info["CFBundleExecutable"]
     with subprocess.Popen([executable], cwd=tmp, env=dict(os.environ, HOME=str(home))) as process:
         try:
             time.sleep(4)
@@ -53,4 +59,4 @@ with tempfile.TemporaryDirectory(prefix="foldarion-install-") as directory:
             if process.poll() is None:
                 process.kill()
     assert "theme=" in settings.read_text()
-    print("DMG checksum, install link, start, quit and settings passed")
+    print("DMG checksum, install link, updater, start, quit and settings passed")

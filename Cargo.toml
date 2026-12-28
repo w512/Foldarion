@@ -27,9 +27,12 @@ rfd = "0.17.2"
 sysinfo = { version = "0.33.1", default-features = false, features = ["disk"] }
 trash = "5.2.6"
 
-# Reads the mount table; already in the tree through other crates.
+# `libc` reads the mount table, `objc2` talks to Sparkle (see src/update.rs).
+# All are already in the tree through other crates.
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
 
 # Compiles the icon into the Windows program; see build.rs.
 [build-dependencies]

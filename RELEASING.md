@@ -1,38 +1,72 @@
-# Releasing Foldarion for macOS
+# Releasing Foldarion
 
-The release files are built, signed and checked on this Mac. Publishing is a separate step: the scripts do not upload anything for users.
+The macOS app is built, signed and notarized on a Mac. GitHub Actions builds the packages for Windows and Linux and creates a draft with them when a tag is pushed. Publication is a separate step.
 
-## Once on a new Mac
+## Prepare a build
 
-1. A **Developer ID Application** certificate in the keychain: `security find-identity -v -p codesigning`.
-2. Access to Apple's notary service. You need an Apple ID, a Team ID and an [app-specific password](https://support.apple.com/en-us/102654):
+1. Set the version in `Cargo.toml` and run `cargo check` to update `Cargo.lock`.
+2. Update [CHANGELOG.md](CHANGELOG.md) and [RELEASE_NOTES.md](RELEASE_NOTES.md). The first line of the notes is `# Foldarion <version>`.
+3. Run the checks in [README.md](README.md). If the dependencies have changed, run `python3 scripts/licenses.py`.
+4. Run `python3 scripts/build-number.py next`. It raises `build-number` when the code differs from the previous build. Sparkle compares this integer. Commit the new number before tagging.
 
-   ```sh
-   xcrun notarytool store-credentials app.foldarion.notary
-   ```
+## Build the Windows and Linux packages
 
-   A profile with another name can be set in `FOLDARION_NOTARY_PROFILE`.
-3. Both Rust targets: `rustup target add aarch64-apple-darwin x86_64-apple-darwin`.
+Run **Actions → Packages → Run workflow** on master before tagging. It runs the tests, builds the packages, installs them, starts the app and uninstalls it. Nothing is published. Try the files from the workflow on real systems:
 
-Keys and passwords are not kept in the repository.
+- `Foldarion-<version>-x64-setup.exe`, not signed
+- `Foldarion-<version>_amd64.deb`
+- `Foldarion-<version>-x86_64.AppImage`
 
-## Release files
+The scripts are `scripts/package-windows.ps1` and `scripts/package-linux.sh`.
 
-1. Update the version in `Cargo.toml` and `Cargo.lock`, and run the checks from [README.md](README.md).
-2. Increment the build number if the code has changed, and build:
+## Signing setup
 
-   ```sh
-   python3 scripts/build-number.py next
-   export FOLDARION_SIGN_IDENTITY="<fingerprint of the Developer ID Application certificate>"
-   python3 scripts/release-macos.py
-   ```
+This part and the next one are for macOS.
 
-   The script submits an archive with the app to Apple, attaches the ticket, packs the app into a DMG and has the image notarized the same way. At the end it copies the app out of the image and runs it for a few seconds.
-3. If the build was interrupted: `python3 scripts/release-macos.py --resume`. Do not delete the records in `target/notary-<build>/` until it is done. If Apple refuses, the reason is in `app-log.json` or `dmg-log.json` there.
+Keep private keys and account credentials outside the checkout. Four things are needed.
 
-The finished files are in `target/notary-<build>/assets/`:
+- A Developer ID Application certificate: `security find-identity -v -p codesigning`.
+- A notarytool Keychain profile, created once with `xcrun notarytool store-credentials <name>`.
+- The Sparkle signing key for `SUPublicEDKey` in `scripts/package-macos.sh`. Its Keychain account is `app.foldarion`.
+- Both Rust targets: `rustup target add aarch64-apple-darwin x86_64-apple-darwin`.
 
-- `Foldarion-<version>-universal.dmg` — for Apple Silicon and Intel;
-- `Foldarion-<version>-universal.dmg.sha256`.
+Back up the Sparkle key. Without it, installed copies refuse every later update. `generate_keys` is in the folder printed by `./scripts/sparkle-macos.sh`:
 
-Commit `build-number` together with the version. Before publishing, check the installation on another Mac.
+```sh
+target/sparkle-2.11.0/bin/generate_keys --account app.foldarion -x <file outside the checkout>
+```
+
+## Create the macOS files
+
+```sh
+export FOLDARION_SIGN_IDENTITY="<Developer ID Application certificate fingerprint>"
+export FOLDARION_NOTARY_PROFILE="<name>"
+python3 scripts/release-macos.py
+```
+
+The script sends the app to Apple, attaches its ticket, then does the same with the disk image. It installs the app from the image into a temporary folder and starts it, signs the Sparkle feed for the final image and runs a test update from a server on this Mac.
+
+After an interruption, use `--resume` for the same build, and keep `target/notary-<build>/` until it is done. If Apple refuses, the reason is in `app-log.json` or `dmg-log.json` there.
+
+The three files are in `target/notary-<build>/assets/`:
+
+- `Foldarion-<version>-universal.dmg`
+- `Foldarion-<version>-universal.dmg.sha256`
+- `appcast.xml`
+
+Test this image on another Mac before publishing. Any change to the code needs a new build number, a new image and a new feed.
+
+## Publish after approval
+
+Push the reviewed commit to master, then tag it:
+
+```sh
+git tag -a v<version> -m "Foldarion <version>"
+git push origin refs/tags/v<version>
+```
+
+The workflow builds the packages again, checks that the tag matches the version and creates a draft with the three packages and `SHA256SUMS.txt`. It never changes a published release. Attach the three macOS files to the draft, nothing else from `target/`.
+
+Publish the release as the latest one, not as a pre-release: installed copies read the feed from [releases/latest](https://github.com/w512/Foldarion/releases/latest/download/appcast.xml). Every later release needs its own `appcast.xml`, or the update check fails.
+
+After publishing, compare the downloaded files with the local ones and update an earlier build with **Check for Updates…**.

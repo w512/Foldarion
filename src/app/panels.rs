@@ -1160,11 +1160,26 @@ impl FoldarionApp {
                     .child(action)
             }))
             .child(
-                div().pt_2().flex().justify_center().child(
-                    button("close-help").small().label("Close").on_click(
+                div()
+                    .pt_2()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_color(Hsla::from(p.weak))
+                            .child(concat!("Foldarion ", env!("CARGO_PKG_VERSION"))),
+                    )
+                    .child(
+                        button("releases")
+                            .small()
+                            .label("All versions")
+                            .on_click(|_, _, cx| cx.open_url(crate::update::RELEASES)),
+                    )
+                    .child(button("close-help").small().label("Close").on_click(
                         cx.listener(|this, _, window, cx| this.set_help(false, window, cx)),
-                    ),
-                ),
+                    )),
             )
             .test_support();
         deferred(

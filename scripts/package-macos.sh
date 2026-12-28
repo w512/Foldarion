@@ -23,6 +23,10 @@ case "${1:-}" in
     ;;
 --universal)
     # Both need: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+    # Panics name source files. The folders of whoever builds the app stay out.
+    cargo_home=${CARGO_HOME:-$HOME/.cargo}
+    export RUSTFLAGS="--remap-path-prefix=$HOME=/home --remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$PWD=/foldarion"
+    export CFLAGS="-ffile-prefix-map=$HOME=/home"
     cargo build --release --locked \
         --target aarch64-apple-darwin --target x86_64-apple-darwin
     set -- "$target_dir/aarch64-apple-darwin/release/foldarion" \
@@ -39,7 +43,10 @@ mkdir -p "$target_dir/dist"
 stage=$(mktemp -d "$target_dir/dist/.package.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 bundle="$stage/Foldarion.app"
-mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
+framework="$bundle/Contents/Frameworks/Sparkle.framework"
+sparkle=$(./scripts/sparkle-macos.sh)
+mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources" "$bundle/Contents/Frameworks"
+ditto "$sparkle/Sparkle.framework" "$framework"
 lipo -create "$@" -output "$bundle/Contents/MacOS/foldarion"
 cp assets/icon/icon.icns LICENSE THIRD-PARTY-LICENSES.txt "$bundle/Contents/Resources/"
 
@@ -60,6 +67,16 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
     <key>LSMinimumSystemVersion</key><string>$MACOSX_DEPLOYMENT_TARGET</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSHumanReadableCopyright</key><string>Copyright © 2026 Nick Blokhin</string>
+    <key>SUFeedURL</key>
+    <string>https://github.com/w512/Foldarion/releases/latest/download/appcast.xml</string>
+    <key>SUPublicEDKey</key><string>4GvAQWouNdaXj3MOnFI6bp3K9JFlm4ddByMsrT3lS8A=</string>
+    <key>SUVerifyUpdateBeforeExtraction</key><true/>
+    <key>SURequireSignedFeed</key><true/>
+    <key>SURequireFeedBundleIdentifier</key><true/>
+    <key>SUAllowsAutomaticUpdates</key><false/>
+    <key>SUEnableAutomaticChecks</key><false/>
+    <key>SUScheduledCheckInterval</key><integer>86400</integer>
     <key>NSAppleEventsUsageDescription</key>
     <string>Foldarion asks Finder to move the items you delete to the Trash.</string>
     <key>NSDesktopFolderUsageDescription</key>
@@ -77,6 +94,13 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
 PLIST
 plutil -lint -s "$bundle/Contents/Info.plist"
 if [ -n "${FOLDARION_SIGN_IDENTITY:-}" ]; then
+    # Sparkle comes with an ad hoc signature. Its helpers have to be of the same
+    # team as the app, signed from the inside out.
+    for item in "$framework"/Versions/B/XPCServices/*.xpc "$framework/Versions/B/Autoupdate" \
+        "$framework/Versions/B/Updater.app" "$framework"; do
+        codesign --force --options runtime --timestamp --preserve-metadata=entitlements \
+            --sign "$FOLDARION_SIGN_IDENTITY" "$item"
+    done
     # Apple only notarizes apps with the hardened runtime and a timestamp.
     codesign --force --options runtime --timestamp \
         --entitlements scripts/entitlements.plist \
@@ -84,7 +108,7 @@ if [ -n "${FOLDARION_SIGN_IDENTITY:-}" ]; then
 else
     codesign --force --sign - "$bundle"
 fi
-codesign --verify --strict "$bundle"
+codesign --verify --deep --strict "$bundle"
 app="$target_dir/dist/Foldarion.app"
 rm -rf "$app"
 mv "$bundle" "$app"

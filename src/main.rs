@@ -12,6 +12,7 @@ mod scan;
 mod settings;
 mod state;
 mod ui;
+mod update;
 mod util;
 mod volumes;
 
@@ -24,8 +25,22 @@ use settings::{Settings, WindowPlace};
 use std::sync::Arc;
 
 define_actions!(foldarion, [Quit, Hide, Minimize, CloseWindow]);
+#[cfg(target_os = "macos")]
+define_actions!(foldarion, [CheckForUpdates, CheckAutomatically]);
+
+/// The updater of the packaged app for macOS.
+#[cfg(target_os = "macos")]
+struct Updates(update::Updater);
+#[cfg(target_os = "macos")]
+impl gpui_kit::Global for Updates {}
 
 fn main() {
+    // The scripts that make the packages try them out with these.
+    match std::env::args().nth(1).as_deref() {
+        Some("--version") => return println!("Foldarion {}", env!("CARGO_PKG_VERSION")),
+        Some("--updater-probe") => return println!("updater: {}", update::probe()),
+        _ => {}
+    }
     let app = gpui_kit::application().with_assets(ui::icons::Assets);
     app.run(|cx| {
         gpui_kit::init(cx);
@@ -64,20 +79,42 @@ fn install_menu(cx: &mut App) {
         KeyBinding::new("cmd-m", Minimize, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
     ]);
+    #[cfg(target_os = "macos")]
+    if let Some(updater) = update::Updater::start() {
+        cx.set_global(Updates(updater));
+        cx.on_action(|_: &CheckForUpdates, cx| cx.global::<Updates>().0.check());
+        cx.on_action(|_: &CheckAutomatically, cx| {
+            let updater = &cx.global::<Updates>().0;
+            updater.set_automatic(!updater.automatic());
+            set_menus(cx);
+        });
+    }
+    set_menus(cx);
+}
+
+fn set_menus(cx: &mut App) {
     let menu = |name: &'static str, items| Menu {
         name: name.into(),
         items,
         disabled: false,
     };
+    let mut own = Vec::new();
+    #[cfg(target_os = "macos")]
+    if let Some(Updates(updater)) = cx.try_global::<Updates>() {
+        own.extend([
+            MenuItem::action("Check for Updates…", CheckForUpdates),
+            MenuItem::action("Check for Updates Automatically", CheckAutomatically)
+                .checked(updater.automatic()),
+            MenuItem::separator(),
+        ]);
+    }
+    own.extend([
+        MenuItem::action("Hide Foldarion", Hide),
+        MenuItem::separator(),
+        MenuItem::action("Quit Foldarion", Quit),
+    ]);
     cx.set_menus([
-        menu(
-            "Foldarion",
-            vec![
-                MenuItem::action("Hide Foldarion", Hide),
-                MenuItem::separator(),
-                MenuItem::action("Quit Foldarion", Quit),
-            ],
-        ),
+        menu("Foldarion", own),
         menu(
             "Window",
             vec![
