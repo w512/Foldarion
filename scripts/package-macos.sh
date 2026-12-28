@@ -41,7 +41,7 @@ trap 'rm -rf "$stage"' EXIT
 bundle="$stage/Foldarion.app"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
 lipo -create "$@" -output "$bundle/Contents/MacOS/foldarion"
-cp assets/icon/icon.icns "$bundle/Contents/Resources/"
+cp assets/icon/icon.icns LICENSE "$bundle/Contents/Resources/"
 
 cat > "$bundle/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

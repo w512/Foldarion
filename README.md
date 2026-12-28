@@ -104,4 +104,8 @@ The release profile enables LTO and a single codegen unit and strips symbols, fo
 
 ## License
 
-The source code has no license yet. GPUI and gpui-kit are distributed under Apache-2.0, and the [Lucide](https://lucide.dev) icons under ISC.
+Copyright © 2026 Nick Blokhin
+
+Foldarion is free software: you can use, change and share it under the terms of the [GNU General Public License, version 3](LICENSE). It comes without any warranty.
+
+GPUI and gpui-kit are distributed under Apache-2.0, and the [Lucide](https://lucide.dev) icons under ISC.

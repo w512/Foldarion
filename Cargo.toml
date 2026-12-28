@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 # Let-chains and `u64::is_multiple_of` used in the code need at least this.
 rust-version = "1.88"
+license = "GPL-3.0-only"
 
 # The goal is a single self-contained binary per platform, so trade
 # compile time for a smaller, faster release build.
