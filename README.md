@@ -4,6 +4,12 @@
 
 ![Rust](https://img.shields.io/badge/Rust-1.88%2B-orange?logo=rust) ![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-blue)
 
+![The map of a home folder, colored by file type](screenshots/map.png)
+
+| Mark several items and move them to the trash at once | Light theme, a color for each folder |
+| --- | --- |
+| ![Two marked files in the Downloads folder](screenshots/marks.png) | ![The same home folder in the light theme](screenshots/light.png) |
+
 ## Features
 
 - Scan a folder, a whole mounted volume, or a folder dropped into the window.
