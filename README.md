@@ -35,7 +35,7 @@ For development this is enough:
 cargo run
 ```
 
-On Linux, building the GUI may need the system development packages that provide GTK and `pkg-config`; their exact names depend on the distribution. The app targets Windows 10+, Linux x86_64 and macOS (Apple Silicon and Intel).
+The interface is built with [GPUI](https://gpui.rs) and drawn by the graphics card: with Metal on macOS, Direct3D on Windows and Vulkan on Linux. The first build takes several minutes. Linux needs `pkg-config` and the development packages for Wayland, X11 (`xcb`, `xkbcommon`), `fontconfig` and Vulkan; their exact names depend on the distribution. The app targets Windows 10+, Linux x86_64 and macOS 12+ (Apple Silicon and Intel).
 
 Once it is running, click **Choose folder…**, open the **Disk…** menu to scan a mounted volume, or drop a folder into the window.
 
@@ -88,12 +88,13 @@ The main parts of the project:
 - `src/model/` — a compact filesystem tree in an index-based arena, and size aggregation;
 - `src/scan/` — the background walk with `jwalk`, the progress channel and cancellation;
 - `src/layout/` — our own implementation of the squarified layout;
-- `src/ui/` — drawing of the treemap, the breadcrumbs and the embedded set of Tabler icons;
-- `src/app.rs` — the app state and the UI;
+- `src/state.rs` — the app state without the window: scanning, the open tree, marks, search;
+- `src/app.rs`, `src/app/` — the GPUI window: events, panels, tests;
+- `src/ui/` — drawing of the treemap, the folder tree, colors and icons;
 - `assets/icon/`, `scripts/` — the app icon and the macOS build.
 
 The release profile enables LTO and a single codegen unit and strips symbols, for a smaller and faster binary.
 
 ## License
 
-The source code has no license yet. The embedded Tabler Icons font is distributed under the MIT license; its text is in [`assets/tabler-icons-LICENSE`](assets/tabler-icons-LICENSE).
+The source code has no license yet. GPUI and gpui-kit are distributed under Apache-2.0, and the [Lucide](https://lucide.dev) icons under ISC.

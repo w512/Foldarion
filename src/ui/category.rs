@@ -3,7 +3,7 @@
 //! every extension separately cannot do.
 
 use crate::model::{Node, NodeId, Tree};
-use eframe::egui::Color32;
+use crate::ui::color::Rgb;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Category {
@@ -102,7 +102,7 @@ impl Category {
         }
     }
 
-    pub fn color(self, colorblind: bool) -> Color32 {
+    pub fn color(self, colorblind: bool) -> Rgb {
         let (r, g, b) = match (self, colorblind) {
             // Neutrals, so the actual file types stand out.
             (Category::Folder, _) => (97, 108, 128),
@@ -127,7 +127,7 @@ impl Category {
             (Category::Program, true) => (240, 228, 66),
             (Category::Data, true) => (62, 62, 62),
         };
-        Color32::from_rgb(r, g, b)
+        Rgb(r, g, b)
     }
 }
 
@@ -259,7 +259,7 @@ mod tests {
             for (i, a) in Category::ALL.into_iter().enumerate() {
                 for b in &Category::ALL[i + 1..] {
                     let (ca, cb) = (a.color(colorblind), b.color(colorblind));
-                    let distance = [(ca.r(), cb.r()), (ca.g(), cb.g()), (ca.b(), cb.b())]
+                    let distance = [(ca.0, cb.0), (ca.1, cb.1), (ca.2, cb.2)]
                         .map(|(x, y)| x.abs_diff(y) as u32)
                         .iter()
                         .sum::<u32>();

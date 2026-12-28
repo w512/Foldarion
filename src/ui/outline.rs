@@ -1,25 +1,15 @@
 //! The folder tree next to the map: an expandable list of everything scanned,
 //! largest first. It follows the map (whatever is opened or selected there is
-//! unfolded and scrolled to) and opens things on the map when clicked.
+//! unfolded and scrolled to). This is the state of the list; the app draws it.
 
-use crate::model::{Marks, NodeId, Tree};
-use crate::ui::category::{Category, CategoryFilter};
-use crate::ui::treemap::{ColorScheme, ViewOpts, display_name, item_menu};
-use crate::ui::{icons, style};
-use crate::util::format_bytes;
-use eframe::egui::text::{LayoutJob, TextWrapping};
-use eframe::egui::{self, Color32, FontId, Key, Pos2, Rect, Sense, Stroke, Vec2};
+use crate::model::{NodeId, Tree};
+use crate::ui::Arrow;
 use std::collections::HashSet;
 
-const ROW_H: f32 = 22.0;
-/// Horizontal shift per nesting level.
-const INDENT: f32 = 14.0;
-/// Width of the expand arrow's click area.
-const ARROW_W: f32 = 18.0;
-
-struct Row {
-    id: NodeId,
-    depth: usize,
+#[derive(Clone, Copy)]
+pub struct Row {
+    pub id: NodeId,
+    pub depth: usize,
 }
 
 /// Which folders are unfolded. Belongs to one tree, like any node id.
@@ -36,26 +26,11 @@ pub struct Outline {
     pub active: bool,
 }
 
-/// What the list needs to know about the map.
-pub struct OutlineView<'a> {
-    pub current: NodeId,
-    pub selected: Option<NodeId>,
-    pub opts: ViewOpts,
-    pub marks: &'a Marks,
-    /// Entries with nothing of this category inside are dimmed.
-    pub filter: Option<&'a CategoryFilter>,
-    /// Whether keys may be used (not while a dialog is open).
-    pub keyboard: bool,
-}
-
-/// What the user asked for in the list this frame.
-#[derive(Default)]
-pub struct OutlineAction {
-    /// Show this item on the map.
-    pub open: Option<NodeId>,
-    pub mark: Option<NodeId>,
-    pub trash: Option<NodeId>,
-    pub rescan: Option<NodeId>,
+/// A key pressed in the list.
+#[derive(Clone, Copy)]
+pub enum ListKey {
+    Arrow(Arrow),
+    Enter,
 }
 
 impl Outline {
@@ -86,16 +61,42 @@ impl Outline {
         self.expanded.iter().copied()
     }
 
+    pub fn is_expanded(&self, id: NodeId) -> bool {
+        self.expanded.contains(&id)
+    }
+
+    /// The visible rows, as of the last [`update`](Self::update).
+    pub fn rows(&self) -> &[Row] {
+        &self.rows
+    }
+
     /// Takes the map's state as known, so that the list does not follow it.
     pub fn synchronized(&mut self, current: NodeId, selected: Option<NodeId>) {
         self.shown = (current, selected);
     }
 
-    fn toggle(&mut self, id: NodeId) {
+    pub fn toggle(&mut self, id: NodeId) {
         if !self.expanded.remove(&id) {
             self.expanded.insert(id);
         }
         self.dirty = true;
+    }
+
+    /// Brings the rows up to date before they are drawn. Returns the row to
+    /// scroll to if the map has moved on.
+    pub fn update(
+        &mut self,
+        tree: &Tree,
+        current: NodeId,
+        selected: Option<NodeId>,
+    ) -> Option<usize> {
+        let target = self.follow(tree, current, selected);
+        self.rebuild(tree);
+        target.and_then(|id| self.position(id))
+    }
+
+    fn position(&self, id: NodeId) -> Option<usize> {
+        self.rows.iter().position(|row| row.id == id)
     }
 
     /// If the map moved on since the last call, unfolds the folders around the
@@ -116,53 +117,41 @@ impl Outline {
         Some(target)
     }
 
-    /// Keys, as in a file manager: up and down go through the rows, right and
-    /// left unfold and fold or step in and out, Enter does either, Space marks.
-    /// Returns the row to scroll to.
-    fn handle_keys(
-        &mut self,
-        ui: &egui::Ui,
-        tree: &Tree,
-        view: &OutlineView,
-        action: &mut OutlineAction,
-    ) -> Option<NodeId> {
-        // The item may be folded away: start from the folder that hides it.
-        let mut at = view.selected.unwrap_or(view.current);
-        let i = loop {
-            match self.rows.iter().position(|row| row.id == at) {
-                Some(i) => break i,
+    /// The row the keys start from: `at`, or the folder that hides it.
+    pub fn visible(&mut self, tree: &Tree, mut at: NodeId) -> Option<(usize, NodeId)> {
+        self.rebuild(tree);
+        loop {
+            match self.position(at) {
+                Some(i) => return Some((i, at)),
                 None if at == tree.root() => return None,
                 None => at = tree.node(at).parent,
             }
-        };
+        }
+    }
+
+    /// Keys, as in a file manager: up and down go through the rows, right and
+    /// left unfold and fold or step in and out, Enter does either. Returns the
+    /// item to go to from `at`.
+    pub fn handle_key(&mut self, tree: &Tree, at: NodeId, key: ListKey) -> Option<NodeId> {
+        let (i, at) = self.visible(tree, at)?;
         let foldable = tree.node(at).first_child.is_some();
         let open = foldable && self.expanded.contains(&at);
-        let pressed = |key| ui.input(|input| input.key_pressed(key));
-
-        let mut go = None;
-        if pressed(Key::ArrowDown) {
-            go = self.rows.get(i + 1).map(|row| row.id);
-        } else if pressed(Key::ArrowUp) {
-            go = i.checked_sub(1).map(|i| self.rows[i].id);
-        } else if pressed(Key::ArrowRight) {
-            if open {
-                go = self.rows.get(i + 1).map(|row| row.id);
-            } else if foldable {
-                self.toggle(at);
+        match key {
+            ListKey::Arrow(Arrow::Down) => return self.rows.get(i + 1).map(|row| row.id),
+            ListKey::Arrow(Arrow::Up) => return i.checked_sub(1).map(|i| self.rows[i].id),
+            ListKey::Arrow(Arrow::Right) if open => {
+                return self.rows.get(i + 1).map(|row| row.id);
             }
-        } else if pressed(Key::ArrowLeft) {
-            if open {
-                self.toggle(at);
-            } else if at != tree.root() {
-                go = Some(tree.node(at).parent);
+            ListKey::Arrow(Arrow::Left) if !open => {
+                return (at != tree.root()).then(|| tree.node(at).parent);
             }
-        } else if pressed(Key::Enter) && foldable {
-            self.toggle(at);
-        } else if pressed(Key::Space) {
-            action.mark = Some(at);
+            ListKey::Arrow(_) | ListKey::Enter => {
+                if foldable {
+                    self.toggle(at);
+                }
+            }
         }
-        action.open = go;
-        go
+        None
     }
 
     fn rebuild(&mut self, tree: &Tree) {
@@ -191,200 +180,6 @@ impl Outline {
             }
         }
     }
-}
-
-/// Draws the list into the remaining space of `ui`.
-pub fn show(
-    ui: &mut egui::Ui,
-    tree: &Tree,
-    view: &OutlineView,
-    outline: &mut Outline,
-) -> OutlineAction {
-    let mut action = OutlineAction::default();
-    let mut target = outline.follow(tree, view.current, view.selected);
-    outline.rebuild(tree);
-    if outline.active && view.keyboard && !ui.ctx().egui_wants_keyboard_input() {
-        target = outline.handle_keys(ui, tree, view, &mut action).or(target);
-        outline.rebuild(tree);
-    }
-
-    let mut toggled = None;
-    egui::ScrollArea::vertical()
-        .auto_shrink(false)
-        .show_viewport(ui, |ui, viewport| {
-            ui.set_height(outline.rows.len() as f32 * ROW_H);
-            let area = ui.max_rect();
-            let row_rect = |i: usize| {
-                Rect::from_min_size(
-                    Pos2::new(area.min.x, area.min.y + i as f32 * ROW_H),
-                    Vec2::new(area.width(), ROW_H),
-                )
-            };
-            if let Some(i) =
-                target.and_then(|target| outline.rows.iter().position(|row| row.id == target))
-            {
-                ui.scroll_to_rect(row_rect(i), None);
-            }
-
-            let first = (viewport.min.y / ROW_H).max(0.0) as usize;
-            let last = ((viewport.max.y / ROW_H).ceil() as usize).min(outline.rows.len());
-            for i in first..last {
-                let row = &outline.rows[i];
-                let state = RowState {
-                    open: outline.expanded.contains(&row.id),
-                    active: outline.active,
-                };
-                if row_ui(ui, tree, view, row, row_rect(i), state, &mut action) {
-                    toggled = Some(row.id);
-                }
-            }
-        });
-
-    if let Some(id) = toggled {
-        outline.toggle(id);
-    }
-    if let Some(id) = action.open {
-        // The clicked row is in view already: do not scroll it away from under
-        // the pointer once the map has followed.
-        let node = tree.node(id);
-        outline.shown = if node.is_dir {
-            (id, None)
-        } else {
-            (node.parent, Some(id))
-        };
-    }
-    action
-}
-
-#[derive(Clone, Copy)]
-struct RowState {
-    /// Unfolded.
-    open: bool,
-    /// The arrow keys move in the list.
-    active: bool,
-}
-
-/// Draws one row; returns whether it is to be folded or unfolded.
-fn row_ui(
-    ui: &egui::Ui,
-    tree: &Tree,
-    view: &OutlineView,
-    row: &Row,
-    rect: Rect,
-    state: RowState,
-    action: &mut OutlineAction,
-) -> bool {
-    let id = row.id;
-    let node = tree.node(id);
-    let binary = view.opts.binary;
-    let selected = view.selected.unwrap_or(view.current) == id;
-    let bytes = format_bytes(node.size, binary);
-
-    // Deep levels share the last indent, so the name always has some room.
-    let indent = (row.depth as f32 * INDENT).min(rect.width() * 0.45);
-    let arrow = Rect::from_min_size(
-        Pos2::new(rect.min.x + indent, rect.min.y),
-        Vec2::new(ARROW_W, ROW_H),
-    );
-
-    // Ids by node, not by position: rows move when a folder is unfolded.
-    let widget_id = ui.id().with(("row", id));
-    let response = ui
-        .interact(rect, widget_id, Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    response.widget_info(|| {
-        let text = format!("{} {bytes}", display_name(node));
-        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, text)
-    });
-    let foldable = node.first_child.is_some();
-    // Added after the row, so it gets the clicks where they overlap.
-    let arrow_clicked = foldable
-        && ui
-            .interact(arrow, widget_id.with("arrow"), Sense::click())
-            .clicked();
-
-    if response.clicked() {
-        if ui.input(|i| i.modifiers.command) {
-            action.mark = Some(id);
-        } else {
-            action.open = Some(id);
-        }
-    }
-    response.context_menu(|ui| {
-        let asked = item_menu(ui, tree, id, view.marks, binary);
-        action.mark = action.mark.or(asked.mark);
-        action.trash = action.trash.or(asked.trash);
-        action.rescan = action.rescan.or(asked.rescan);
-    });
-
-    let visuals = ui.visuals();
-    let painter = ui.painter();
-    if selected {
-        let strength = if state.active { 0.5 } else { 0.25 };
-        painter.rect_filled(rect, 4.0, style::ACCENT.gamma_multiply(strength));
-    } else if response.hovered() || response.has_focus() {
-        painter.rect_filled(rect, 4.0, visuals.text_color().gamma_multiply(0.09));
-    }
-
-    let marked = view.marks.covers(tree, id);
-    let dimmed = view.filter.is_some_and(|f| f.bytes_in(id) == 0);
-    let fade = if dimmed { 0.45 } else { 1.0 };
-    let weak = visuals.weak_text_color().gamma_multiply(fade);
-    let text = if marked {
-        style::DANGER
-    } else {
-        visuals.text_color().gamma_multiply(fade)
-    };
-
-    if foldable {
-        let c = arrow.center();
-        let points = if state.open {
-            [(-4.0, -2.0), (0.0, 2.0), (4.0, -2.0)]
-        } else {
-            [(-2.0, -4.0), (2.0, 0.0), (-2.0, 4.0)]
-        };
-        let points = points.map(|(x, y)| c + Vec2::new(x, y)).to_vec();
-        painter.line(points, Stroke::new(1.5_f32, weak));
-    }
-
-    let line = |text: String, size: f32, color: Color32, width: f32| {
-        let mut job = LayoutJob::simple_singleline(text, FontId::proportional(size), color);
-        job.wrap = TextWrapping::truncate_at_width(width);
-        painter.layout_job(job)
-    };
-    let put = |x: f32, galley: std::sync::Arc<egui::Galley>| {
-        let y = rect.center().y - galley.size().y / 2.0;
-        painter.galley(Pos2::new(x, y), galley, Color32::PLACEHOLDER);
-    };
-
-    let (icon, icon_color) = if node.is_dir {
-        (icons::FOLDER, style::ACCENT.gamma_multiply(fade))
-    } else if view.opts.scheme == ColorScheme::Type && !dimmed {
-        // The same colors as on the map.
-        (icons::FILE, Category::of(node).color(view.opts.colorblind))
-    } else {
-        (icons::FILE, weak)
-    };
-    put(
-        arrow.max.x,
-        line(icon.to_owned(), 14.0, icon_color, f32::INFINITY),
-    );
-
-    let size = line(bytes, 12.5, weak, f32::INFINITY);
-    let name_x = arrow.max.x + 20.0;
-    let size_x = rect.max.x - 6.0 - size.size().x;
-    let name = display_name(node).to_owned();
-    put(
-        name_x,
-        line(name, 13.0, text, (size_x - 8.0 - name_x).max(0.0)),
-    );
-    put(size_x, size);
-
-    let double_clicked = foldable && response.double_clicked();
-    response.on_hover_ui(|ui| {
-        ui.label(tree.path_of(id).display().to_string());
-    });
-    arrow_clicked || double_clicked
 }
 
 #[cfg(test)]

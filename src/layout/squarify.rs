@@ -2,7 +2,7 @@
 //!
 //! Rectangles whose area is proportional to size, laid out so that the aspect
 //! ratio is as close to 1 as possible (squares read better than long strips).
-//! A pure function with no egui dependency — covered by unit tests.
+//! A pure function with no GUI dependency — covered by unit tests.
 
 use crate::model::NodeId;
 

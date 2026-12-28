@@ -2,7 +2,6 @@
 //! Used for the "scan a whole disk" picker and the free/used-space indicator.
 
 use crossbeam_channel::{Receiver, TryRecvError, bounded};
-use eframe::egui;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -72,28 +71,37 @@ impl VolumeMonitor {
         self.updated = None;
     }
 
-    /// Picks up a finished enumeration, if any. Never blocks.
-    pub fn poll(&mut self) {
-        let Some(rx) = &self.in_flight else { return };
+    /// Picks up a finished enumeration, if any, and returns whether there was
+    /// one. Never blocks.
+    pub fn poll(&mut self) -> bool {
+        let Some(rx) = &self.in_flight else {
+            return false;
+        };
         match rx.try_recv() {
             Ok(volumes) => self.volumes = Some(volumes),
-            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Empty) => return false,
             // The thread died; keep the old list and retry after the usual delay.
             Err(TryRecvError::Disconnected) => {}
         }
         self.in_flight = None;
         self.updated = Some(Instant::now());
+        true
+    }
+
+    /// Whether an enumeration is running, so [`poll`](Self::poll) has to be
+    /// called again.
+    pub fn is_reading(&self) -> bool {
+        self.in_flight.is_some()
     }
 
     /// Starts an enumeration if the list is older than `max_age` and none is
-    /// running. Never blocks; a repaint is requested once the result is ready.
-    pub fn refresh(&mut self, ctx: &egui::Context, max_age: Duration) {
-        self.refresh_with(ctx, max_age, list);
+    /// running. Never blocks.
+    pub fn refresh(&mut self, max_age: Duration) {
+        self.refresh_with(max_age, list);
     }
 
     fn refresh_with(
         &mut self,
-        ctx: &egui::Context,
         max_age: Duration,
         list: impl FnOnce() -> Vec<Volume> + Send + 'static,
     ) {
@@ -102,13 +110,11 @@ impl VolumeMonitor {
             return;
         }
         let (tx, rx) = bounded(1);
-        let ctx = ctx.clone();
         // If spawning fails, `tx` is dropped and `poll` sees a disconnect.
         let _ = thread::Builder::new()
             .name("foldarion-volumes".into())
             .spawn(move || {
                 let _ = tx.send(list());
-                ctx.request_repaint();
             });
         self.in_flight = Some(rx);
     }
@@ -146,15 +152,14 @@ mod tests {
 
     #[test]
     fn hung_enumeration_neither_blocks_nor_piles_up() {
-        let ctx = egui::Context::default();
         let mut monitor = VolumeMonitor::default();
         let (release, gate) = bounded::<()>(0);
         // Would deadlock right here if the enumeration ran on this thread.
-        monitor.refresh_with(&ctx, Duration::ZERO, move || {
+        monitor.refresh_with(Duration::ZERO, move || {
             let _ = gate.recv();
             vec![volume("/")]
         });
-        monitor.refresh_with(&ctx, Duration::ZERO, || panic!("second enumeration"));
+        monitor.refresh_with(Duration::ZERO, || panic!("second enumeration"));
         assert!(monitor.volumes().is_none());
 
         release.send(()).unwrap();
@@ -164,18 +169,17 @@ mod tests {
 
     #[test]
     fn refreshes_only_when_stale_or_invalidated() {
-        let ctx = egui::Context::default();
         let mut monitor = VolumeMonitor::default();
         let hour = Duration::from_secs(3600);
-        monitor.refresh_with(&ctx, hour, || vec![volume("/")]);
+        monitor.refresh_with(hour, || vec![volume("/")]);
         poll_until_idle(&mut monitor);
 
-        monitor.refresh_with(&ctx, hour, Vec::new);
+        monitor.refresh_with(hour, Vec::new);
         assert!(monitor.in_flight.is_none(), "a fresh list was re-read");
 
         monitor.invalidate();
         assert!(monitor.volumes().is_some(), "the old list stays available");
-        monitor.refresh_with(&ctx, hour, Vec::new);
+        monitor.refresh_with(hour, Vec::new);
         assert!(monitor.in_flight.is_some());
     }
 }

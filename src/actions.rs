@@ -44,56 +44,41 @@ fn launch(command: &mut Command) {
 /// How many items the confirmation dialog lists by name.
 const LISTED_ITEMS: usize = 10;
 
-/// Outcome of [`confirm_and_trash`].
-pub enum TrashOutcome {
-    /// The user dismissed the confirmation dialog; nothing was done.
-    Cancelled,
-    Done {
-        /// Indices of the items that are gone from their place.
-        removed: Vec<usize>,
-        /// User-facing message if some items are still there — the caller must
-        /// surface it, never swallow it.
-        error: Option<String>,
-    },
+/// What [`trash`] did.
+pub struct TrashOutcome {
+    /// Indices of the items that are gone from their place.
+    pub removed: Vec<usize>,
+    /// User-facing message if some items are still there — the caller must
+    /// surface it, never swallow it.
+    pub error: Option<String>,
 }
 
-/// Asks for confirmation (native dialog) and, if granted, moves `paths` to the
-/// trash. `total` is their formatted size. The dialog belongs to `window`, or it
-/// could open on another monitor. Never uses `fs::remove`:
-/// user-facing deletes go to the trash.
-pub fn confirm_and_trash(paths: &[PathBuf], total: &str, window: &eframe::Frame) -> TrashOutcome {
-    let confirmed = rfd::MessageDialog::new()
-        .set_parent(window)
-        .set_level(rfd::MessageLevel::Warning)
-        .set_title("Move to trash")
-        .set_description(confirmation_text(paths, total))
-        .set_buttons(rfd::MessageButtons::OkCancel)
-        .show();
-
-    if confirmed != rfd::MessageDialogResult::Ok {
-        return TrashOutcome::Cancelled;
-    }
+/// Moves `paths` to the trash; what the user deletes is never removed with
+/// `fs::remove`. Can take long, so it does not belong on the UI thread; the
+/// caller must have asked to confirm.
+pub fn trash(paths: &[PathBuf]) -> TrashOutcome {
     trash_with(paths, |paths| {
         trash::delete_all(paths).map_err(|e| e.to_string())
     })
 }
 
-fn confirmation_text(paths: &[PathBuf], total: &str) -> String {
+/// Title and text of the dialog that asks to confirm moving `paths` to the
+/// trash. `total` is their formatted size.
+pub fn confirmation_text(paths: &[PathBuf], total: &str) -> (String, String) {
     if let [path] = paths {
-        return format!(
-            "Move this item ({total}) to the trash?\n\n{}",
-            path.display()
-        );
+        let title = format!("Move this item ({total}) to the trash?");
+        return (title, path.display().to_string());
     }
-    let mut text = format!("Move {} items ({total}) to the trash?\n", paths.len());
-    for path in paths.iter().take(LISTED_ITEMS) {
-        text.push('\n');
-        text.push_str(&truncate_middle(&path.display().to_string(), 70));
-    }
+    let title = format!("Move {} items ({total}) to the trash?", paths.len());
+    let mut lines: Vec<String> = paths
+        .iter()
+        .take(LISTED_ITEMS)
+        .map(|path| truncate_middle(&path.display().to_string(), 70))
+        .collect();
     if paths.len() > LISTED_ITEMS {
-        text.push_str(&format!("\n…and {} more", paths.len() - LISTED_ITEMS));
+        lines.push(format!("…and {} more", paths.len() - LISTED_ITEMS));
     }
-    text
+    (title, lines.join("\n"))
 }
 
 /// Runs `delete` on the paths that exist and reports what is really gone. A
@@ -128,7 +113,7 @@ fn trash_with(
         };
         format!("Could not move {what} to the trash: {reason}")
     });
-    TrashOutcome::Done { removed, error }
+    TrashOutcome { removed, error }
 }
 
 #[cfg(test)]
@@ -152,21 +137,22 @@ mod tests {
             fs::remove_file(present[0]).unwrap();
             Err("no permission".into())
         });
-        let TrashOutcome::Done { removed, error } = outcome else {
-            panic!("not cancelled");
-        };
-        assert_eq!(removed, [0, 1]);
-        let error = error.unwrap();
+        assert_eq!(outcome.removed, [0, 1]);
+        let error = outcome.error.unwrap();
         assert!(error.contains("2 of 4") && error.contains("no permission"));
     }
 
     #[test]
     fn confirmation_lists_a_limited_number_of_items() {
         let paths: Vec<PathBuf> = (0..13).map(|i| format!("/dir/{i}").into()).collect();
-        let text = confirmation_text(&paths, "5 GiB");
-        assert!(text.contains("13 items (5 GiB)"));
+        let (title, text) = confirmation_text(&paths, "5 GiB");
+        assert!(title.contains("13 items (5 GiB)"));
         assert!(text.contains("/dir/9") && !text.contains("/dir/10"));
         assert!(text.ends_with("…and 3 more"));
-        assert!(confirmation_text(&paths[..1], "1 GiB").contains("this item (1 GiB)"));
+        assert!(
+            confirmation_text(&paths[..1], "1 GiB")
+                .0
+                .contains("this item (1 GiB)")
+        );
     }
 }

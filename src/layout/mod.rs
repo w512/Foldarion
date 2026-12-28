@@ -1,4 +1,4 @@
-//! Treemap layout. Pure logic with no egui dependency — tested separately.
+//! Treemap layout. Pure logic with no GUI dependency — tested separately.
 
 mod squarify;
 

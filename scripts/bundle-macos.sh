@@ -7,7 +7,8 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-export MACOSX_DEPLOYMENT_TARGET=11.0
+# What the Metal shaders of GPUI need.
+export MACOSX_DEPLOYMENT_TARGET=12.0
 target_dir=${CARGO_TARGET_DIR:-target}
 app="$target_dir/dist/Foldarion.app"
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
