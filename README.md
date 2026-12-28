@@ -108,4 +108,4 @@ Copyright © 2026 Nick Blokhin
 
 Foldarion is free software: you can use, change and share it under the terms of the [GNU General Public License, version 3](LICENSE). It comes without any warranty.
 
-GPUI and gpui-kit are distributed under Apache-2.0, and the [Lucide](https://lucide.dev) icons under ISC.
+GPUI and gpui-kit are distributed under Apache-2.0, and the [Lucide](https://lucide.dev) icons under ISC. [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt) has the licenses of everything the app contains; after changing the dependencies, update it with `python3 scripts/licenses.py`.

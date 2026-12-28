@@ -108,6 +108,8 @@ def main():
         parser.error("Set FOLDARION_SIGN_IDENTITY to a Developer ID Application certificate fingerprint")
     if state.exists() and not args.resume:
         parser.error(f"{state} already exists. Use --resume or increment the build number")
+    if not (state / "app.json").exists():
+        run("python3", "scripts/licenses.py", "--check")
     state.mkdir(parents=True, exist_ok=True)
     archive = state / "Foldarion.zip"
     if not (state / "app.json").exists():

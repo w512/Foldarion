@@ -14,7 +14,8 @@ os.chdir(Path(__file__).resolve().parents[1])
 number = Path("build-number")
 record = Path("target/build-sources")
 sources = ["src", "assets", "build.rs", "Cargo.toml", "Cargo.lock",
-           "scripts/package-macos.sh", "scripts/entitlements.plist"]
+           "scripts/package-macos.sh", "scripts/entitlements.plist",
+           "LICENSE", "THIRD-PARTY-LICENSES.txt"]
 
 
 def fingerprint():
