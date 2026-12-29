@@ -1,6 +1,6 @@
 [package]
 name = "foldarion"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 # Let-chains and `u64::is_multiple_of` used in the code need at least this.
 rust-version = "1.88"

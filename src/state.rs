@@ -70,6 +70,8 @@ pub struct Loaded {
     pub entries: u64,
     /// Where entries could not be read, see [`ScanUpdate::Done`].
     pub skipped: Vec<NodeId>,
+    /// Folders not read because their content is only in the cloud.
+    pub cloud: Vec<NodeId>,
     /// Other volumes left out of the scan (their mount points).
     pub excluded: Vec<PathBuf>,
     /// Whether the scan left out other volumes.
@@ -255,18 +257,20 @@ impl Session {
         loop {
             let error = match scanning.handle.rx.try_recv() {
                 Ok(ScanUpdate::Progress { files, current }) => {
-                    scanning.files = files;
+                    scanning.files = scanning.files.max(files);
                     scanning.current = current;
                     continue;
                 }
                 Ok(ScanUpdate::Done {
                     mut tree,
                     skipped,
+                    cloud,
                     excluded,
                 }) => {
                     tree.measure(self.on_disk);
                     let one_volume = scanning.handle.one_volume;
-                    let loaded = Loaded::new(tree, skipped, excluded, one_volume);
+                    let mut loaded = Loaded::new(tree, skipped, excluded, one_volume);
+                    loaded.cloud = cloud;
                     self.state = AppState::Loaded(Box::new(loaded));
                     self.volumes.invalidate();
                     return true;
@@ -325,6 +329,7 @@ impl Loaded {
             selected: None,
             entries: 0,
             skipped,
+            cloud: Vec::new(),
             excluded,
             one_volume,
             rescans: Vec::new(),
@@ -424,7 +429,9 @@ impl Loaded {
             let finished = self.rescans.iter_mut().enumerate().find_map(|(i, rescan)| {
                 loop {
                     match rescan.handle.rx.try_recv() {
-                        Ok(ScanUpdate::Progress { files, .. }) => rescan.files = files,
+                        Ok(ScanUpdate::Progress { files, .. }) => {
+                            rescan.files = rescan.files.max(files);
+                        }
                         Ok(update) => return Some((i, update)),
                         Err(TryRecvError::Empty) => return None,
                         Err(TryRecvError::Disconnected) => {
@@ -441,8 +448,9 @@ impl Loaded {
                 ScanUpdate::Done {
                     tree,
                     skipped,
+                    cloud,
                     excluded,
-                } => self.replace_folder(id, tree, &skipped, excluded),
+                } => self.replace_folder(id, tree, &skipped, &cloud, excluded),
                 ScanUpdate::Missing => self.remove_nodes(&[id]),
                 ScanUpdate::Failed(e) => error = Some(e),
                 ScanUpdate::Cancelled | ScanUpdate::Progress { .. } => {}
@@ -457,6 +465,7 @@ impl Loaded {
         id: NodeId,
         fresh: Tree,
         new_skipped: &[NodeId],
+        new_cloud: &[NodeId],
         new_excluded: Vec<PathBuf>,
     ) {
         let tree = &mut self.tree;
@@ -464,6 +473,7 @@ impl Loaded {
         // Rescans of folders in it are covered by this one.
         self.rescans.retain(|r| !is_inside(tree, r.id, id));
         self.skipped.retain(|&s| !is_inside(tree, s, id));
+        self.cloud.retain(|&c| !is_inside(tree, c, id));
         self.excluded.retain(|e| !e.starts_with(&path));
         self.excluded.extend(new_excluded);
 
@@ -478,11 +488,9 @@ impl Loaded {
             .collect();
 
         let base = tree.replace(id, fresh);
-        self.skipped.extend(
-            new_skipped
-                .iter()
-                .map(|&s| if s == 0 { id } else { base + s }),
-        );
+        let placed = |&n: &NodeId| if n == 0 { id } else { base + n };
+        self.skipped.extend(new_skipped.iter().map(placed));
+        self.cloud.extend(new_cloud.iter().map(placed));
 
         let found: HashMap<NodeId, Result<NodeId, NodeId>> = names
             .into_iter()
@@ -517,6 +525,7 @@ impl Loaded {
             }
             self.marks.forget(tree, id);
             self.skipped.retain(|&s| !is_inside(tree, s, id));
+            self.cloud.retain(|&c| !is_inside(tree, c, id));
             self.rescans.retain(|r| !is_inside(tree, r.id, id));
             tree.detach(id);
         }

@@ -8,19 +8,57 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use jwalk::{Parallelism, WalkDirGeneric};
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::fs::Metadata;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
-/// How often to send a progress update (once per N processed entries).
+/// How often to send a progress update (once per N measured files).
 const PROGRESS_EVERY: u64 = 4096;
 
-/// jwalk walk whose per-entry `client_state` carries the file's length and
-/// its space on disk (`None` if the `stat` failed), computed on jwalk's parallel workers so the
-/// `stat` calls are not serialized on our scan thread. `ReadDirState` is
-/// unused (`()`).
-type SizedWalk = WalkDirGeneric<((), Option<(u64, u64)>)>;
+/// jwalk reads each folder on one worker. From this many entries on, their
+/// sizes are read by several threads, or everything would wait for that one.
+const BIG_FOLDER: usize = 4096;
+
+/// How many entries of a big folder a thread takes at a time.
+const BATCH: usize = 256;
+
+/// What a worker found out about an entry.
+#[derive(Debug, Default)]
+enum Found {
+    /// Nothing: a folder, a symlink, or a file whose `stat` failed.
+    #[default]
+    Nothing,
+    /// The length of a file and its space on disk.
+    Sizes(u64, u64),
+    /// A folder whose content is not on this disk, see [`is_cloud_only`].
+    CloudOnly,
+}
+
+/// jwalk walk whose per-entry `client_state` is filled on jwalk's parallel
+/// workers so the `stat` calls are not serialized on our scan thread.
+/// `ReadDirState` is unused (`()`).
+type SizedWalk = WalkDirGeneric<((), Found)>;
+type WalkedEntry = jwalk::Result<jwalk::DirEntry<((), Found)>>;
+
+/// Hands out `entries` in batches to threads of its own. jwalk's pool will not
+/// do: its idle workers block until the next folder is read, so they could not
+/// help, and waiting for them could go on forever.
+fn in_parallel(entries: &mut [WalkedEntry], work: impl Fn(&mut [WalkedEntry]) + Sync) {
+    let threads = thread::available_parallelism().map_or(4, |n| n.get().min(16));
+    let batches = Mutex::new(entries.chunks_mut(BATCH));
+    let next = || batches.lock().unwrap().next();
+    thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                while let Some(batch) = next() {
+                    work(batch);
+                }
+            });
+        }
+    });
+}
 
 /// Handle to a running scan: the update channel + the cancellation flag.
 pub struct ScanHandle {
@@ -90,7 +128,14 @@ fn spawn(root: PathBuf, one_volume: bool, root_is_fs_root: bool) -> ScanHandle {
             } else {
                 Vec::new()
             };
-            run_scan(root, excluded, root_is_fs_root, &tx, &cancel_for_thread);
+            run_scan(
+                root,
+                excluded,
+                root_is_fs_root,
+                is_cloud_only,
+                &tx,
+                &cancel_for_thread,
+            );
         })
         .expect("failed to spawn scan thread");
 
@@ -135,6 +180,22 @@ fn pruned_children(dir: &Path, root_is_fs_root: bool) -> &'static [&'static str]
     &[]
 }
 
+/// Whether a folder is only a placeholder for one in the cloud (iCloud Drive
+/// and other providers on macOS). Listing it would make the system download
+/// it: seconds of waiting for each, and less free space afterwards.
+#[cfg(target_os = "macos")]
+fn is_cloud_only(metadata: &Metadata) -> bool {
+    use std::os::macos::fs::MetadataExt;
+    // From <sys/stat.h>; the libc crate does not have it.
+    const SF_DATALESS: u32 = 0x4000_0000;
+    metadata.st_flags() & SF_DATALESS != 0
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_cloud_only(_metadata: &Metadata) -> bool {
+    false
+}
+
 /// Whether `path` is, or lies inside, something [`pruned_children`] drops.
 fn is_pruned(path: &Path, root_is_fs_root: bool) -> bool {
     path.ancestors().any(|p| {
@@ -149,10 +210,12 @@ fn is_pruned(path: &Path, root_is_fs_root: bool) -> bool {
 
 /// Walks `root` and sends the resulting tree. `excluded` folders are not read,
 /// nor, if this is (a part of) a scan of `/`, what [`pruned_children`] drops.
+/// Folders for which `cloud_only` holds are kept, but not read.
 fn run_scan(
     root: PathBuf,
     mut excluded: Vec<PathBuf>,
     root_is_fs_root: bool,
+    cloud_only: fn(&Metadata) -> bool,
     tx: &Sender<ScanUpdate>,
     cancel: &AtomicBool,
 ) {
@@ -161,13 +224,16 @@ fn run_scan(
     let mut nodes: Vec<Node> = Vec::with_capacity(1 << 16);
     // stack[d] = NodeId of the node at depth d in the current DFS branch.
     let mut stack: Vec<NodeId> = Vec::new();
-    // Non-directory entries — what the UI reports as "N files".
-    let mut files: u64 = 0;
-    // Everything walked (directories included) — drives the progress cadence.
-    let mut entries: u64 = 0;
+    // Non-directory entries — what the UI reports as "N files". The workers
+    // count and report them: this thread takes the folders in order, so it can
+    // be waiting for one while the others go on.
+    let measured = AtomicU64::new(0);
+    let progress = tx.clone();
     // Entries skipped due to per-item access errors (permissions, busy/system
     // files). Reported to the UI so the user knows the tree is incomplete.
     let mut skipped: Vec<NodeId> = Vec::new();
+    // Folders that were not read because their content is only in the cloud.
+    let mut cloud: Vec<NodeId> = Vec::new();
 
     // jwalk yields entries in depth-first order; following symlinks is disabled
     // by default (we do not dereference symlinks). The
@@ -208,15 +274,41 @@ fn run_scan(
             if let Some(names) = excluded_in.get(path) {
                 children.retain(|c| !c.as_ref().is_ok_and(|e| names.contains(&e.file_name)));
             }
-            for child in children.iter_mut().flatten() {
-                let ft = child.file_type();
-                if !ft.is_dir() && !ft.is_symlink() {
-                    // `None` = the stat failed; counted as skipped below.
-                    child.client_state = child
-                        .metadata()
-                        .map(|m| (m.len(), space.of(&child.path(), &m)))
-                        .ok();
+            let measure = |batch: &mut [WalkedEntry]| {
+                let mut files = 0;
+                for child in batch.iter_mut().flatten() {
+                    let ft = child.file_type();
+                    if ft.is_dir() {
+                        // Only macOS has such folders: no `stat` for nothing.
+                        if cfg!(any(target_os = "macos", test))
+                            && child.metadata().is_ok_and(|m| cloud_only(&m))
+                        {
+                            child.client_state = Found::CloudOnly;
+                            child.read_children_path = None;
+                        }
+                        continue;
+                    }
+                    files += 1;
+                    if !ft.is_symlink() {
+                        // If the stat fails, it is counted as skipped below.
+                        if let Ok(m) = child.metadata() {
+                            child.client_state = Found::Sizes(m.len(), space.of(&child.path(), &m));
+                        }
+                    }
                 }
+                let before = measured.fetch_add(files, Ordering::Relaxed);
+                let files = before + files;
+                if before / PROGRESS_EVERY != files / PROGRESS_EVERY {
+                    let _ = progress.send(ScanUpdate::Progress {
+                        files,
+                        current: path.to_path_buf(),
+                    });
+                }
+            };
+            if children.len() < BIG_FOLDER {
+                measure(children);
+            } else {
+                in_parallel(children, measure);
             }
         });
 
@@ -254,8 +346,8 @@ fn run_scan(
         // are not dereferenced).
         let (size, other_size) = if is_dir || is_symlink {
             (0, 0)
-        } else if let Some(sizes) = entry.client_state {
-            sizes
+        } else if let Found::Sizes(size, on_disk) = entry.client_state {
+            (size, on_disk)
         } else {
             // The worker's stat failed (permissions): the entry stays in the
             // tree (its name is known) but its size is missing, so it counts
@@ -275,6 +367,7 @@ fn run_scan(
         if unread {
             skipped.push(id);
         }
+        let in_cloud = matches!(entry.client_state, Found::CloudOnly);
         if depth == 0 {
             nodes.push(Node {
                 name,
@@ -317,15 +410,8 @@ fn run_scan(
             stack.push(id);
         }
 
-        entries += 1;
-        if !is_dir {
-            files += 1;
-        }
-        if entries.is_multiple_of(PROGRESS_EVERY) {
-            let _ = tx.send(ScanUpdate::Progress {
-                files,
-                current: entry.path(),
-            });
+        if in_cloud {
+            cloud.push(id);
         }
     }
 
@@ -356,6 +442,7 @@ fn run_scan(
     let _ = tx.send(ScanUpdate::Done {
         tree,
         skipped,
+        cloud,
         excluded,
     });
 }
@@ -620,6 +707,7 @@ mod tests {
             root.to_path_buf(),
             excluded.clone(),
             false,
+            is_cloud_only,
             &tx,
             &AtomicBool::default(),
         );
@@ -632,6 +720,77 @@ mod tests {
         // Only the exact path is excluded, not other folders of that name.
         assert_eq!(tree.node(tree.root()).size, 1100);
         assert_eq!(e, excluded);
+    }
+
+    /// Real placeholders cannot be made by hand, so read-only folders stand in.
+    #[test]
+    #[cfg(unix)]
+    fn cloud_only_folders_are_reported_but_not_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_file(&root.join("a.bin"), 100);
+        for name in ["here", "cloud"] {
+            fs::create_dir(root.join(name)).unwrap();
+            write_file(&root.join(name).join("b.bin"), 1000);
+        }
+        fs::set_permissions(root.join("cloud"), fs::Permissions::from_mode(0o555)).unwrap();
+
+        let (tx, rx) = unbounded();
+        run_scan(
+            root.to_path_buf(),
+            Vec::new(),
+            false,
+            |m| m.permissions().mode() & 0o777 == 0o555,
+            &tx,
+            &AtomicBool::default(),
+        );
+        fs::set_permissions(root.join("cloud"), fs::Permissions::from_mode(0o755)).unwrap();
+        let Ok(ScanUpdate::Done {
+            tree,
+            skipped,
+            cloud,
+            ..
+        }) = rx.recv()
+        else {
+            panic!("scan did not finish");
+        };
+        assert_eq!(tree.node(tree.root()).size, 1100);
+        assert!(skipped.is_empty());
+        assert_eq!(cloud.len(), 1);
+        let folder = tree.node(cloud[0]);
+        assert!(folder.is_dir && &*folder.name == "cloud");
+        assert_eq!(tree.children(cloud[0]).count(), 0);
+    }
+
+    #[test]
+    fn big_folders_are_measured_completely() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // The last batch is not a full one.
+        let count = BIG_FOLDER * 2 + 7;
+        for i in 0..count {
+            write_file(&root.join(format!("f{i}")), i % 10);
+        }
+        fs::create_dir(root.join("sub")).unwrap();
+        write_file(&root.join("sub/b.bin"), 1_000_000);
+
+        let handle = spawn_scan(root.to_path_buf(), true);
+        let mut reported = Vec::new();
+        let tree = loop {
+            match handle.rx.recv().unwrap() {
+                ScanUpdate::Progress { files, .. } => reported.push(files),
+                ScanUpdate::Done { tree, skipped, .. } => {
+                    assert!(skipped.is_empty());
+                    break tree;
+                }
+                _ => panic!("scan did not finish"),
+            }
+        };
+        let sizes: usize = (0..count).map(|i| i % 10).sum();
+        assert_eq!(tree.node(tree.root()).size, sizes as u64 + 1_000_000);
+        assert_eq!(tree.nodes.len(), count + 3);
+        assert_eq!(reported.len(), 2);
     }
 
     #[test]
@@ -647,19 +806,28 @@ mod tests {
         // so the scan cannot run ahead and finish before it is cancelled.
         let (tx, rx) = crossbeam_channel::bounded(0);
         let cancel = AtomicBool::new(false);
-        let mut last = None;
+        let (mut cancelled, mut done) = (false, false);
         thread::scope(|scope| {
             scope.spawn(|| {
                 let tx = tx; // dropped at the end, which closes the channel
-                run_scan(root.to_path_buf(), Vec::new(), false, &tx, &cancel);
+                run_scan(
+                    root.to_path_buf(),
+                    Vec::new(),
+                    false,
+                    is_cloud_only,
+                    &tx,
+                    &cancel,
+                );
             });
             assert!(matches!(rx.recv(), Ok(ScanUpdate::Progress { .. })));
             cancel.store(true, Ordering::Relaxed);
             // Must end with `Cancelled`, never with `Done`.
+            // The workers may still report progress after it.
             for message in &rx {
-                last = Some(message);
+                cancelled |= matches!(message, ScanUpdate::Cancelled);
+                done |= matches!(message, ScanUpdate::Done { .. });
             }
         });
-        assert!(matches!(last, Some(ScanUpdate::Cancelled)));
+        assert!(cancelled && !done);
     }
 }

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.1
+
+- Scans no longer wait for iCloud. Folders whose content is only in the cloud, such as many books, are not opened and so not downloaded. The status bar shows how many there are.
+- The file counter no longer stands still for many seconds on folders with a very large number of files.
+
 ## 1.0.0
 
 The first public version.

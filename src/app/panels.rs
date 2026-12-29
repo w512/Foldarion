@@ -1088,6 +1088,19 @@ impl FoldarionApp {
                     .into_any_element(),
             );
         }
+        if !loaded.cloud.is_empty() {
+            let n = loaded.cloud.len();
+            let plural = if n == 1 { "" } else { "s" };
+            parts.push(
+                weak(format!("{n} folder{plural} only in the cloud"), cx)
+                    .id("cloud")
+                    .tooltip(text_tooltip(
+                        "Their content is not on this disk, so its size is not known.\n\
+                         Rescanning such a folder downloads it.",
+                    ))
+                    .into_any_element(),
+            );
+        }
         if !loaded.skipped.is_empty() {
             let warning = palette(cx).warning;
             let n = format_count(loaded.skipped.len() as u64);
